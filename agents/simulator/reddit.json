@@ -1,0 +1,36 @@
+{
+  "platform": "reddit",
+  "display_name": "Reddit",
+  "color": "#ff4500",
+  "contract_version": 1,
+  "_help": "SIMULATED Reddit collector. It prints plain lines, read through the regex patterns below (the zero-code-change way to integrate).",
+  "cwd": ".",
+  "command": ["{python}", "agents/simulator/sim_agent.py", "--platform", "reddit", "--style", "plain", "--topic", "{topic}",
+              "--out", "{output_dir}", "--posts", "{posts}", "--comments-per-post", "{comments_per_post}",
+              "--speed", "{speed}", "--fault", "{fault}", "--attempt", "{attempt}", "--growth", "{growth}"],
+  "params": {"posts": 12, "comments_per_post": 60, "speed": 1.0, "fault": "none", "growth": 0},
+  "continuous_params": {"growth": 4},
+  "output": {"comments": "comments.csv"},
+  "exit_codes": {"0": "success"},
+  "timeouts": {"stall_seconds": 20, "startup_seconds": 25, "max_task_minutes": 30},
+  "retry": {"max_attempts": 4, "backoff_seconds": [3, 6, 10, 15]},
+  "log_files": [],
+  "login_help": "(simulated) nothing to sign in to; click Resume on the Reddit card",
+  "progress": {
+    "stages": [{"name": "posts", "weight": 0.2}, {"name": "comments", "weight": 0.8}],
+    "patterns": [
+      {"regex": "^\\[reddit\\] searching", "stage": "posts", "message": "Searching Reddit"},
+      {"regex": "^\\[reddit\\] found (?P<done>\\d+)/(?P<total>\\d+) posts", "stage": "posts", "done": "done", "total": "total",
+       "message": "Finding submissions"},
+      {"regex": "^\\[reddit\\] submission (?P<done>\\d+)/(?P<total>\\d+): (?P<new>\\d+) comments \\(total (?P<items>\\d+)\\)",
+       "stage": "comments", "done": "done", "total": "total", "items": "items", "message": "Reading comment trees"},
+      {"regex": "RATELIMIT: sleeping until (?P<until>\\d\\d:\\d\\d:\\d\\d)", "until": "until", "status": "waiting",
+       "level": "warning", "message": "Reddit rate limit: sleeping until {until}"},
+      {"regex": "^\\[reddit\\] finished", "message": "Finished"}
+    ]
+  },
+  "column_map": {
+    "comments": {"comment_id": "name", "comment_url": "permalink", "parent_post_id": "submission_id",
+                 "parent_comment_id": "parent_id"}
+  }
+}

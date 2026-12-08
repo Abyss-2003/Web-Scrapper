@@ -1,0 +1,57 @@
+{
+  "run_name": "",
+  "topics": ["NEET paper leak"],
+  "data_dir": "data",
+  "window": {"_help": "Dates collected (posts and comments), Indian Standard Time days. Empty from/to: the last `days` days. --from/--to/--days on `pipeline up` override this.", "from": "", "to": "", "days": 2},
+  "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": []},
+  "platforms": {
+    "x": {
+      "enabled": true,
+      "mode": "local",
+      "manifest": "agents/x/agent.json",
+      "concurrency": 1,
+      "_help": "Kept light to lower the risk of X limiting or suspending the account: up to 150 replies per post, only posts with at least 5 replies, the same light limits in --continuous runs, a 30-minute rest between passes, and no new work outside 08:00-23:00 (local time; a pass running at 23:00 finishes).",
+      "params": {"scrolls": 12, "comments_limit": 150, "min_replies": 5},
+      "continuous_params": {"scrolls": 12, "comments_limit": 150, "min_replies": 5},
+      "pass_pause_minutes": 30,
+      "active_hours": "08:00-23:00"
+    },
+    "instagram": {
+      "enabled": true,
+      "mode": "local",
+      "manifest": "agents/instagram/agent.json",
+      "concurrency": 1,
+      "params": {"scrolls": 12, "comments_limit": 500}
+    },
+    "reddit": {
+      "enabled": true,
+      "mode": "local",
+      "manifest": "agents/reddit/agent.json",
+      "concurrency": 1,
+      "params": {"pages": 3, "comments_limit": 500, "sort": "new"}
+    }
+  },
+  "policies": {
+    "lease_seconds": 45,
+    "circuit_breaker": {"failures": 3, "cooldown_minutes": 10},
+    "merge_debounce_seconds": 10,
+    "min_free_disk_gb": 1.0,
+    "internet_probe": {"enabled": true, "interval_seconds": 15, "targets": ["1.1.1.1:443", "8.8.8.8:53"]},
+    "spawn_local_workers": true,
+    "exit_when_done": false
+  },
+  "related_topics": {
+    "_help": "Related topics found in the collected data (e.g. \"dhoni csk\" for \"dhoni ipl retirement\") are added to the run by themselves, under their parent topic. auto_add false (or --no-related) turns it off.",
+    "auto_add": true,
+    "max_per_topic": 4,
+    "min_records": 150,
+    "min_count": 20,
+    "min_share": 0.05,
+    "check_every_minutes": 10,
+    "anchors": {},
+    "aliases": {}
+  },
+  "diagnosis": {
+    "llm": {"enabled": true, "model": "claude-opus-5-5", "effort": "high", "max_calls_per_run": 20, "timeout_seconds": 90}
+  }
+}

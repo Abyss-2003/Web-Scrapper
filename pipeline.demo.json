@@ -1,0 +1,27 @@
+{
+  "run_name": "demo",
+  "topics": ["NEET paper leak", "Dhoni IPL retirement", "Delhi student protest"],
+  "data_dir": "data",
+  "server": {"host": "127.0.0.1", "port": 8765},
+  "platforms": {
+    "x": {
+      "enabled": true, "mode": "local", "manifest": "agents/simulator/x.json",
+      "params": {"posts": 14, "comments_per_post": 70, "speed": 0.7,
+                 "fault": "rate_limit@1~0.65,crash_selector@1~0.3,locked@1~0.35"}
+    },
+    "instagram": {
+      "enabled": true, "mode": "local", "manifest": "agents/simulator/instagram.json",
+      "params": {"posts": 14, "comments_per_post": 70, "speed": 0.7, "fault": "login@1~0.3,hang@1~0.5"}
+    },
+    "reddit": {
+      "enabled": true, "mode": "local", "manifest": "agents/simulator/reddit.json",
+      "params": {"posts": 14, "comments_per_post": 70, "speed": 0.7, "fault": "network@1~0.2,unknown@1~0.5"}
+    }
+  },
+  "policies": {
+    "lease_seconds": 15,
+    "merge_debounce_seconds": 2,
+    "circuit_breaker": {"failures": 4, "cooldown_minutes": 1}
+  },
+  "diagnosis": {"llm": {"enabled": true, "max_calls_per_run": 5}}
+}

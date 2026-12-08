@@ -1,0 +1,67 @@
+{
+  "platform": "x",
+  "display_name": "X",
+  "color": "#e7e9ea",
+  "contract_version": 1,
+  "_help": [
+    "The X collector lives in collectors/x (see its README). It runs from the project folder with the worker's own",
+    "Python and reports progress through sdk/pipeline_sdk.py: {scrolls} scrolls of X's Latest search; each new",
+    "post's thread is read right away in a second tab for up to {comments_limit} direct replies (0 = all), and a",
+    "closing pass reads the threads left unfinished. The sign-in lives in auth\\x_auth.json (it travels with the",
+    "project folder); with accounts.json's X username and password the collector signs in again by itself.",
+    "Exit codes: 0 done (also: X has no posts for the topic), 1 failed, 2 bad arguments, 3 partial,",
+    "4 needs a person, 130 Ctrl+C."
+  ],
+  "cwd": ".",
+  "command": ["{python}", "-m", "collectors.x", "--topic", "{topic}", "--output-dir", "{output_dir}",
+              "--scrolls", "{scrolls}", "--comments-limit", "{comments_limit}", "--min-replies", "{min_replies}",
+              "--from", "{date_from}", "--to", "{date_to}", "--days", "{days}"],
+  "params": {"scrolls": 12, "comments_limit": 500, "min_replies": 1, "date_from": "", "date_to": "", "days": 2},
+  "_continuous_help": "--continuous (no limits): 300 scrolls of Latest (~1,000-3,000 posts) with every reply of each (0 = all); the next pass picks up what is new. Raise it with --param x.scrolls=N.",
+  "continuous_params": {"scrolls": 300, "comments_limit": 0},
+  "output": {"comments": "comments.csv", "posts": "posts.csv"},
+  "exit_codes": {"0": "success", "3": "partial", "130": "interrupted"},
+  "timeouts": {"stall_seconds": 480, "startup_seconds": 300, "max_task_minutes": 600},
+  "retry": {"max_attempts": 4, "backoff_seconds": [30, 120, 300, 900]},
+  "log_files": [],
+  "env": {"PYTHONUTF8": "1"},
+  "setup_check": {"env_any": ["X_USERNAME"],
+                  "files_any": ["%X_AUTH_FILE%", "%TRIBUTARY_AUTH_DIR%\\x_auth.json"]},
+  "login_help": "from the project folder run  python -m collectors.x --login-only  and sign in in the window that opens (the session is saved in auth\\x_auth.json), or put the X username and password in accounts.json for automatic sign-in",
+  "_session_help": "X sets about a year on auth_token at each sign-in. Every run saves the refreshed session again (also every 30 minutes); with the X username and password in accounts.json the collector signs in again by itself when it ends.",
+  "session": {"storage_state": ["%X_AUTH_FILE%", "%TRIBUTARY_AUTH_DIR%\\x_auth.json"],
+              "cookie": "auth_token", "domain": "x.com", "credentials_env": ["X_USERNAME", "X_PASSWORD"]},
+  "progress": {
+    "stages": [
+      {"name": "login", "weight": 0.03},
+      {"name": "search", "weight": 0.85},
+      {"name": "comments", "weight": 0.12}
+    ],
+    "patterns": [
+      {"regex": "\\| Opening the Latest search: ", "message": "Searching X's Latest posts"},
+      {"regex": "\\| Scroll (?P<done>\\d+)/(?P<total>\\d+): (?P<posts>\\d+) posts so far", "message": "Scroll {done}/{total}: {posts} posts found"},
+      {"regex": "\\| Search reached its depth limit", "message": "Continuing the search further back in time"},
+      {"regex": "\\| Collecting comments for (?P<total>\\d+) posts", "message": "Collecting the remaining comments"},
+      {"regex": "X search error page: ", "level": "error", "message": "X kept showing its error page; this search stopped"},
+      {"regex": "\\| Comments: X showed \"Something went wrong\" on \\d+ threads in a row", "level": "warning",
+       "message": "X error page on several threads; they are tried again later"},
+      {"regex": "\\| Topic summary: ", "message": "Topic finished"}
+    ]
+  },
+  "column_map": {
+    "comments": {
+      "comment_id": "comment_id", "comment_url": "comment_url", "parent_post_id": "parent_post_id",
+      "parent_post_url": "parent_post_url", "depth": "depth", "author": "username", "text": "text",
+      "created_at_utc": "posted_at_utc", "collected_at_utc": "collected_at_utc", "like_count": "likes_count",
+      "reply_count": "replies_count", "share_count": "reposts_count", "view_count": "views_count",
+      "language": "language", "hashtags": "hashtags", "mentions": "mentions", "media": "media"
+    },
+    "posts": {
+      "post_id": "post_id", "post_url": "post_url", "author": "username", "text": "text",
+      "created_at_utc": "posted_at_utc", "collected_at_utc": "collected_at_utc", "like_count": "likes_count",
+      "reply_count": "replies_count", "share_count": "reposts_count", "view_count": "views_count",
+      "language": "language", "hashtags": "hashtags", "mentions": "mentions", "media": "media"
+    }
+  },
+  "null_tokens": []
+}

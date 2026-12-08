@@ -1,0 +1,62 @@
+{
+  "platform": "reddit",
+  "display_name": "Reddit",
+  "color": "#ff4500",
+  "contract_version": 1,
+  "_help": [
+    "The Reddit collector lives in collectors/reddit (see its README). It runs from the repository root with the",
+    "worker's own Python and reports progress through sdk/pipeline_sdk.py. Reddit needs a signed-in session (it",
+    "refuses signed-out JSON requests); the collector keeps it in auth\\reddit_auth.json (it travels with the",
+    "project folder), signs in with accounts.json's username and password when there is none, or asks in its window.",
+    "Posts and comments are kept only from the run's dates (pipeline.json 'window').",
+    "Exit codes: 0 done (also: Reddit has no posts for the topic), 1 failed, 2 bad arguments, 3 partial,",
+    "4 needs a person, 130 Ctrl+C."
+  ],
+  "cwd": ".",
+  "command": ["{python}", "-m", "collectors.reddit", "--topic", "{topic}", "--output-dir", "{output_dir}",
+              "--pages", "{pages}", "--comments-limit", "{comments_limit}", "--sort", "{sort}",
+              "--from", "{date_from}", "--to", "{date_to}", "--days", "{days}"],
+  "params": {"pages": 3, "comments_limit": 500, "sort": "new", "date_from": "", "date_to": "", "days": 2},
+  "_continuous_help": "--continuous (no limits): every page Reddit's search lists (10 x 100 posts) in four sort orders, which together find far more posts than one, and every comment of each post (0 = all, replies included). The next pass picks up new posts, and finished posts that gathered many new comments are fetched again.",
+  "continuous_params": {"pages": 10, "comments_limit": 0, "sort": "new,relevance,top,comments"},
+  "output": {"comments": "comments.csv", "posts": "posts.csv"},
+  "exit_codes": {"0": "success", "3": "partial", "130": "interrupted"},
+  "timeouts": {"stall_seconds": 420, "startup_seconds": 180, "max_task_minutes": 480},
+  "retry": {"max_attempts": 3, "backoff_seconds": [120, 600, 1800]},
+  "log_files": [],
+  "env": {},
+  "setup_check": {"env_any": ["REDDIT_USERNAME"],
+                  "files_any": ["%REDDIT_AUTH_FILE%", "%TRIBUTARY_AUTH_DIR%\\reddit_auth.json",
+                                "%LOCALAPPDATA%\\Tributary\\reddit\\auth.json"]},
+  "login_help": "from the project folder run  python -m collectors.reddit --login-only  and sign in in the window that opens (username and password; Reddit refuses signed-out requests), or put the Reddit username and password in accounts.json for automatic sign-in",
+  "_session_help": "Reddit sets about six months on reddit_session at each sign-in. With the Reddit username and password in accounts.json the collector signs in again by itself when it ends.",
+  "session": {"storage_state": ["%REDDIT_AUTH_FILE%", "%TRIBUTARY_AUTH_DIR%\\reddit_auth.json",
+                                "%LOCALAPPDATA%\\Tributary\\reddit\\auth.json"],
+              "cookie": "reddit_session", "domain": "reddit.com", "credentials_env": ["REDDIT_USERNAME", "REDDIT_PASSWORD"]},
+  "progress": {
+    "stages": [
+      {"name": "login", "weight": 0.03},
+      {"name": "search", "weight": 0.87},
+      {"name": "comments", "weight": 0.10}
+    ],
+    "patterns": [
+      {"regex": "\\| Searching Reddit for ", "message": "Searching Reddit"},
+      {"regex": "\\| Fetching comments for (?P<total>\\d+) posts", "message": "Collecting comments"},
+      {"regex": "\\| Topic summary: ", "message": "Topic finished"}
+    ]
+  },
+  "column_map": {
+    "comments": {
+      "comment_id": "comment_id", "comment_url": "comment_url", "parent_post_id": "post_id",
+      "parent_post_url": "post_url", "parent_comment_id": "parent_comment_id", "depth": "depth",
+      "author": "author", "text": "comment", "created_at_utc": "created_at", "collected_at_utc": "collected_at_utc",
+      "like_count": "score", "media": "media"
+    },
+    "posts": {
+      "post_id": "post_id", "post_url": "post_url", "author": "author", "title": "title", "text": "text",
+      "created_at_utc": "posted_at", "collected_at_utc": "collected_at_utc", "like_count": "score",
+      "reply_count": "num_comments", "community": "subreddit"
+    }
+  },
+  "null_tokens": []
+}

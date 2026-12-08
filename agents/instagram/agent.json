@@ -1,0 +1,62 @@
+{
+  "platform": "instagram",
+  "display_name": "Instagram",
+  "color": "#e1306c",
+  "contract_version": 1,
+  "_help": [
+    "The Instagram collector lives in collectors/instagram (see its README). It runs from the repository root",
+    "with the worker's own Python, reports progress through sdk/pipeline_sdk.py, and keeps its saved login in",
+    "auth\\instagram_auth.json (it travels with the project folder; credentials for an automatic sign-in come",
+    "from accounts.json). Posts and comments are kept only from the run's dates (pipeline.json 'window').",
+    "Exit codes: 0 done, 1 failed or no posts found, 2 bad arguments, 3 partial, 4 needs a person, 130 Ctrl+C."
+  ],
+  "cwd": ".",
+  "command": ["{python}", "-m", "collectors.instagram", "--topic", "{topic}", "--output-dir", "{output_dir}",
+              "--scrolls", "{scrolls}", "--comments-limit", "{comments_limit}",
+              "--from", "{date_from}", "--to", "{date_to}", "--days", "{days}"],
+  "params": {"scrolls": 12, "comments_limit": 500, "date_from": "", "date_to": "", "days": 2},
+  "_continuous_help": "--continuous (no limits): scroll until Instagram shows no more posts (it stops by itself after 3 scrolls with nothing new) and take every comment (0 = all). The next pass picks up new posts; finished posts are not fetched again.",
+  "continuous_params": {"scrolls": 1000, "comments_limit": 0},
+  "output": {"comments": "comments.csv", "posts": "posts.csv"},
+  "exit_codes": {"0": "success", "3": "partial", "130": "interrupted"},
+  "timeouts": {"stall_seconds": 420, "startup_seconds": 180, "max_task_minutes": 480},
+  "retry": {"max_attempts": 3, "backoff_seconds": [120, 600, 1800]},
+  "log_files": [],
+  "env": {},
+  "setup_check": {"env_any": ["IG_USERNAME"],
+                  "files_any": ["%IG_AUTH_FILE%", "%TRIBUTARY_AUTH_DIR%\\instagram_auth.json",
+                                "%LOCALAPPDATA%\\Tributary\\instagram\\auth.json"]},
+  "login_help":"from the project folder run  python -m collectors.instagram --login-only  and sign in in the window that opens (or put the Instagram username and password in accounts.json for automatic sign-in)",
+  "session": {"storage_state": ["%IG_AUTH_FILE%", "%TRIBUTARY_AUTH_DIR%\\instagram_auth.json",
+                                "%LOCALAPPDATA%\\Tributary\\instagram\\auth.json"],
+              "cookie": "sessionid", "domain": "instagram.com", "credentials_env": ["IG_USERNAME", "IG_PASSWORD"]},
+  "progress": {
+    "stages": [
+      {"name": "login", "weight": 0.03},
+      {"name": "search", "weight": 0.77},
+      {"name": "details", "weight": 0.05},
+      {"name": "comments", "weight": 0.15}
+    ],
+    "patterns": [
+      {"regex": "\\| Opening https://www\\.instagram\\.com/", "message": "Searching Instagram"},
+      {"regex": "\\| Opening (?P<total>\\d+) posts that are missing details", "message": "Opening posts that are missing details"},
+      {"regex": "\\| Fetching comments for (?P<total>\\d+) posts", "message": "Collecting comments"},
+      {"regex": "\\| Topic summary: ", "message": "Topic finished"}
+    ]
+  },
+  "column_map": {
+    "comments": {
+      "comment_id": "comment_id", "comment_url": "comment_url", "parent_post_id": "post_shortcode",
+      "parent_post_url": "post_url", "parent_comment_id": "parent_comment_id", "depth": "depth",
+      "author": "username", "text": "text", "created_at_utc": "date_utc", "collected_at_utc": "collected_at_utc",
+      "like_count": "likes", "reply_count": "reply_count"
+    },
+    "posts": {
+      "post_id": "shortcode", "post_url": "post_url", "author": "owner_username", "text": "caption",
+      "created_at_utc": "date_utc", "collected_at_utc": "collected_at_utc", "like_count": "likes",
+      "reply_count": "comments", "view_count": "video_play_count", "hashtags": "hashtags", "mentions": "mentions",
+      "media": "display_url"
+    }
+  },
+  "null_tokens": []
+}

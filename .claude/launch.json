@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "demo",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "pipeline", "demo", "--calm", "--continuous", "--port", "8799", "--no-browser", "--topics", "alpha topic", "beta topic", "gamma topic"],
+      "port": 8799
+    }
+  ]
+}

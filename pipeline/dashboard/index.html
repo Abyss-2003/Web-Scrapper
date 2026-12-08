@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="pipeline-token" content="__PIPELINE_TOKEN__">
+  <meta name="run-id" content="__RUN_ID__">
+  <title>Web Scraping Pipeline · live dashboard</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M4 8c8 0 10 8 12 8M4 24c8 0 10-8 12-8M4 16h12m0 0h12' stroke='%2322d3ee' stroke-width='3' fill='none' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M3 8c8 0 10 8 13 8M3 24c8 0 10-8 13-8M3 16h13m0 0h13"/></svg>
+      <div>
+        <div class="brand-name">TRIBUTARY</div>
+        <div class="brand-sub">X · Instagram · Reddit → one dataset</div>
+      </div>
+    </div>
+    <div class="run-meta">
+      <span class="pill" id="run-status">connecting</span>
+      <span class="mono" id="run-id">__RUN_ID__</span>
+      <span class="dim" id="run-elapsed"></span>
+      <span class="pill mode" id="run-mode" hidden title="Continuous: every topic is collected again and again for new posts and comments until you click Stop &amp; save">∞ continuous</span>
+      <span class="live" id="live-dot" title="Live connection to the control plane"><i></i><b>LIVE</b></span>
+    </div>
+    <nav class="actions">
+      <button data-act="add-topics" title="Add topics to this run">＋ Topics</button>
+      <button data-act="merge" hidden title="Rebuild the unified CSV now">⇢ Merge now</button>
+      <button data-act="retry-failed" title="Re-queue failed, cancelled and blocked tasks">↻ Retry failed</button>
+      <a class="button" id="dl-comments" href="#" title="Download the current topic's CSV">⬇ Topic CSV</a>
+      <button data-act="open-folder" title="Open the output folder in Explorer">📂</button>
+      <button data-act="hold-topic" id="hold-topic" title="Put the running topic on hold and collect the next one">⏸ Pause</button>
+      <button data-act="stop-run" id="stop-run" class="danger" title="Stop the running topic, save it and take it out of the queue; the topics up next wait until you click Start">■ Stop &amp; save</button>
+    </nav>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main>
+    <section class="hero panel">
+      <svg id="flow" viewBox="0 0 1200 360" role="img" aria-label="Live pipeline flow"></svg>
+      <div class="kpis">
+        <div class="kpi"><span class="kpi-label">Comments collected · this topic</span><span class="kpi-value" id="kpi-items">0</span></div>
+        <div class="kpi"><span class="kpi-label">Throughput</span><span class="kpi-value" id="kpi-rate">0</span><span class="kpi-unit">/ min</span></div>
+        <div class="kpi" hidden><span class="kpi-label">Tasks done</span><span class="kpi-value" id="kpi-tasks">0/0</span>
+          <span class="kpi-bar"><i id="kpi-tasks-bar"></i></span></div>
+        <div class="kpi"><span class="kpi-label">Open incidents</span><span class="kpi-value" id="kpi-incidents">0</span></div>
+        <div class="kpi"><span class="kpi-label">Topic CSV <span class="live-tag" id="kpi-merged-live" hidden>● live</span></span>
+          <span class="kpi-value" id="kpi-merged">—</span><span class="kpi-unit" id="kpi-merged-at"></span>
+          <span class="kpi-split" id="kpi-merged-split"></span></div>
+      </div>
+    </section>
+
+    <section class="health" id="health" aria-label="Component health"></section>
+
+    <section class="agents" id="agents"></section>
+
+    <section class="split">
+      <div class="panel">
+        <div class="panel-head"><h2>Tasks</h2><span class="dim" id="task-summary"></span></div>
+        <div class="matrix-wrap"><table class="matrix" id="matrix"></table></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Incidents &amp; fixes</h2>
+          <div class="seg" id="incident-filter">
+            <button data-filter="open" class="on">Open</button><button data-filter="all">All</button>
+          </div>
+        </div>
+        <div class="incidents" id="incidents"></div>
+      </div>
+    </section>
+
+    <section class="panel console-panel">
+      <div class="panel-head">
+        <h2>Live log</h2>
+        <div class="console-tools">
+          <div class="seg" id="log-platforms"></div>
+          <select id="log-level" aria-label="Minimum level">
+            <option value="debug">all levels</option>
+            <option value="info" selected>info +</option>
+            <option value="warning">warnings +</option>
+            <option value="error">errors only</option>
+          </select>
+          <input id="log-search" type="search" placeholder="filter text…" aria-label="Filter log text">
+          <label class="toggle"><input type="checkbox" id="log-follow" checked> follow</label>
+        </div>
+      </div>
+      <div class="console" id="console" role="log" aria-live="off"></div>
+    </section>
+  </main>
+
+  <aside class="drawer" id="drawer" hidden>
+    <div class="drawer-head"><h3 id="drawer-title"></h3><button class="ghost" data-act="close-drawer" aria-label="Close">✕</button></div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <dialog id="topics-dialog">
+    <form method="dialog" id="topics-form">
+      <h3>Add topics to this run</h3>
+      <label class="field">Add to
+        <select id="topics-target">
+          <option value="">New topic(s)</option>
+        </select>
+      </label>
+      <div id="topics-new">
+        <p class="dim">One per line or comma-separated. Each topic gets its own CSV and one task per platform.</p>
+        <textarea id="topics-input" rows="4" placeholder="NEET paper leak&#10;#ReNEET&#10;Dhoni IPL retirement"></textarea>
+      </div>
+      <label class="field">Keywords <span class="dim" id="keywords-hint">(optional, for a single new topic)</span>
+        <textarea id="keywords-input" rows="3" placeholder="neet 2026 leak&#10;nta paper leak&#10;#NEETScam"></textarea>
+      </label>
+      <p class="dim">Each keyword is searched separately, but its posts and comments go into the same topic CSV.</p>
+      <div class="dates-row">
+        <label>From <input type="date" id="topics-from"></label>
+        <label>To <input type="date" id="topics-to"></label>
+      </div>
+      <p class="dim" id="topics-dates-hint">Dates are Indian Standard Time days. Leave them empty to use this run's dates.</p>
+      <div class="dialog-actions">
+        <button value="cancel" class="ghost">Cancel</button>
+        <button value="ok" id="topics-submit">Add &amp; start</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="stop-dialog">
+    <form method="dialog" id="stop-form">
+      <h3>Stop the running topic and save?</h3>
+      <p class="dim">The running topic's collectors stop (each gets a few seconds to save what it holds), the topic moves
+        to <b>Finished</b> and its CSV is merged one last time, usually within 10–20 s. Topics up next stay in the queue
+        and wait until you click <b>▶ Start</b>.</p>
+      <p class="dim" id="stop-dialog-count"></p>
+      <div class="dialog-actions">
+        <button value="cancel" class="ghost">Keep collecting</button>
+        <button value="ok" class="danger" id="stop-submit">■ Stop &amp; save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

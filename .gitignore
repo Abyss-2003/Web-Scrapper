@@ -1,0 +1,41 @@
+# Secrets
+.env
+*.env
+!.env.example
+**/auth*.json
+**/cookies*.json
+**/storage_state*.json
+
+# Browser profiles hold live sessions: never commit them
+**/user-data-dir/
+**/playwright/.auth/
+
+# Collected data and run state (personal data of other people: keep it out of git)
+data/
+output/
+outputs/
+*.csv
+*.jsonl
+!fixtures/**/*.csv
+**/.collector.sqlite3*
+
+# Logs
+logs/
+*.log
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# OS / editors
+Thumbs.db
+.DS_Store
+.vscode/*
+!.vscode/settings.json
+
+# Sign-in details and saved sessions (accounts.json, auth/): they work like passwords
+accounts.json
+auth/

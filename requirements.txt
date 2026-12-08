@@ -1,0 +1,6 @@
+# The collectors (X, Instagram, Reddit) drive the installed Google Chrome through Playwright.
+# The control plane, workers, merger and dashboard use only the Python standard library (3.10+).
+playwright==1.64.0
+
+# Optional: Claude explains errors that no built-in rule recognises.
+# anthropic

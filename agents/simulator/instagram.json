@@ -1,0 +1,26 @@
+{
+  "platform": "instagram",
+  "display_name": "Instagram",
+  "color": "#e1306c",
+  "contract_version": 1,
+  "_help": "SIMULATED Instagram collector. It reports through sdk/pipeline_sdk.py (structured events), so no regex patterns are needed.",
+  "cwd": ".",
+  "command": ["{python}", "agents/simulator/sim_agent.py", "--platform", "instagram", "--style", "sdk", "--topic", "{topic}",
+              "--out", "{output_dir}", "--posts", "{posts}", "--comments-per-post", "{comments_per_post}",
+              "--speed", "{speed}", "--fault", "{fault}", "--attempt", "{attempt}", "--growth", "{growth}"],
+  "params": {"posts": 12, "comments_per_post": 60, "speed": 1.0, "fault": "none", "growth": 0},
+  "continuous_params": {"growth": 4},
+  "output": {"comments": "comments.csv"},
+  "exit_codes": {"0": "success"},
+  "timeouts": {"stall_seconds": 20, "startup_seconds": 25, "max_task_minutes": 30},
+  "retry": {"max_attempts": 4, "backoff_seconds": [3, 6, 10, 15]},
+  "log_files": [],
+  "login_help": "(simulated) nothing to sign in to; click Resume on the Instagram card",
+  "progress": {
+    "stages": [{"name": "posts", "weight": 0.25}, {"name": "comments", "weight": 0.75}],
+    "patterns": []
+  },
+  "column_map": {
+    "comments": {"comment_id": "comment_pk", "parent_post_id": "shortcode", "parent_comment_id": "parent_comment_pk"}
+  }
+}

@@ -1,0 +1,150 @@
+{
+  "platform": "x",
+  "display_name": "X",
+  "color": "#e7e9ea",
+  "contract_version": 1,
+  "_help": "SIMULATED X collector for demos and tests. It prints the same lines and SDK events as collectors/x, so the patterns below are the real X patterns (keep them in sync with agents/x/agent.json).",
+  "cwd": ".",
+  "command": [
+    "{python}",
+    "agents/simulator/sim_agent.py",
+    "--platform",
+    "x",
+    "--style",
+    "x",
+    "--topic",
+    "{topic}",
+    "--out",
+    "{output_dir}",
+    "--posts",
+    "{posts}",
+    "--comments-per-post",
+    "{comments_per_post}",
+    "--speed",
+    "{speed}",
+    "--fault",
+    "{fault}",
+    "--attempt",
+    "{attempt}",
+    "--growth",
+    "{growth}"
+  ],
+  "params": {
+    "posts": 12,
+    "comments_per_post": 60,
+    "speed": 1.0,
+    "fault": "none",
+    "growth": 0
+  },
+  "continuous_params": {
+    "growth": 4
+  },
+  "output": {
+    "comments": "comments.csv",
+    "posts": "posts.csv"
+  },
+  "exit_codes": {
+    "0": "success",
+    "3": "partial",
+    "130": "interrupted"
+  },
+  "timeouts": {
+    "stall_seconds": 20,
+    "startup_seconds": 25,
+    "max_task_minutes": 30
+  },
+  "retry": {
+    "max_attempts": 4,
+    "backoff_seconds": [
+      3,
+      6,
+      10,
+      15
+    ]
+  },
+  "log_files": [],
+  "login_help": "(simulated) nothing to sign in to; click Resume on the X card",
+  "progress": {
+    "stages": [
+      {
+        "name": "login",
+        "weight": 0.03
+      },
+      {
+        "name": "search",
+        "weight": 0.85
+      },
+      {
+        "name": "comments",
+        "weight": 0.12
+      }
+    ],
+    "patterns": [
+      {
+        "regex": "\\| Opening the Latest search: ",
+        "message": "Searching X's Latest posts"
+      },
+      {
+        "regex": "\\| Scroll (?P<done>\\d+)/(?P<total>\\d+): (?P<posts>\\d+) posts so far",
+        "message": "Scroll {done}/{total}: {posts} posts found"
+      },
+      {
+        "regex": "\\| Search reached its depth limit",
+        "message": "Continuing the search further back in time"
+      },
+      {
+        "regex": "\\| Collecting comments for (?P<total>\\d+) posts",
+        "message": "Collecting the remaining comments"
+      },
+      {
+        "regex": "X search error page: ",
+        "level": "error",
+        "message": "X kept showing its error page; this search stopped"
+      },
+      {
+        "regex": "\\| Comments: X showed \"Something went wrong\" on \\d+ threads in a row",
+        "level": "warning",
+        "message": "X error page on several threads; they are tried again later"
+      },
+      {
+        "regex": "\\| Topic summary: ",
+        "message": "Topic finished"
+      }
+    ]
+  },
+  "column_map": {
+    "comments": {
+      "comment_id": "comment_id",
+      "comment_url": "comment_url",
+      "parent_post_id": "parent_post_id",
+      "parent_post_url": "parent_post_url",
+      "depth": "depth",
+      "author": "username",
+      "text": "text",
+      "created_at_utc": "posted_at_utc",
+      "collected_at_utc": "collected_at_utc",
+      "like_count": "likes_count",
+      "reply_count": "replies_count",
+      "share_count": "reposts_count",
+      "view_count": "views_count",
+      "language": "language",
+      "hashtags": "hashtags",
+      "mentions": "mentions",
+      "media": "media"
+    },
+    "posts": {
+      "post_id": "post_id",
+      "post_url": "post_url",
+      "author": "username",
+      "text": "text",
+      "created_at_utc": "posted_at_utc",
+      "collected_at_utc": "collected_at_utc",
+      "like_count": "likes_count",
+      "reply_count": "replies_count",
+      "share_count": "reposts_count",
+      "view_count": "views_count",
+      "language": "language"
+    }
+  },
+  "null_tokens": []
+}
