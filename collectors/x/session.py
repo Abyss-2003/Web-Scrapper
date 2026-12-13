@@ -21,7 +21,8 @@ import time
 
 from playwright.sync_api import Error as PlaywrightError
 
-from collectors.common.browser import close_quietly, is_closed_error, launch_chromium, new_context_with_session, save_storage_state
+from collectors.common.browser import (close_quietly, enable_resource_filter, is_closed_error, launch_chromium,
+                                       new_context_with_session, save_storage_state)
 from collectors.common.textutil import mask_identity
 from collectors.x import xpage
 
@@ -356,6 +357,8 @@ def open_browser(playwright, settings, progress, log):
                                  force=settings.login_only and not saved)
         session.save()   # the cookies X refreshed while opening: saved even if the run is killed later
         progress.every(SAVE_EVERY_SECONDS, session.save, 'Saving the X session')
+        if not settings.login_only:
+            enable_resource_filter(context, log)
     except BaseException:
         progress.use_sleep(None)
         close_quietly(browser)

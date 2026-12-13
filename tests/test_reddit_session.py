@@ -20,6 +20,7 @@ class FakeContext:
     def __init__(self, cookies=None):
         self.jar = list(cookies or [])
         self.saved_to = []
+        self.route = mock.Mock()
 
     def cookies(self):
         return list(self.jar)
@@ -180,10 +181,12 @@ class OpenBrowserTests(unittest.TestCase):
                                         saved=True)
         self.assertEqual(reasons, [])
         self.assertEqual(opened.page.url, session_module.HOME_URL)
+        opened.context.route.assert_called_once()
 
     def test_login_only_signs_in_unless_already_signed_in(self):
-        _, reasons = self.run_open(lambda url: url, login_only=True)
+        opened, reasons = self.run_open(lambda url: url, login_only=True)
         self.assertEqual(reasons, ['Signing in only (--login-only)'])
+        opened.context.route.assert_not_called()
         _, reasons = self.run_open(lambda url: url, cookies=[{'name': 'reddit_session', 'value': 'ok', 'domain': '.reddit.com'}],
                                    login_only=True)
         self.assertEqual(reasons, [])

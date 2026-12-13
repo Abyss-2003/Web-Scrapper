@@ -19,8 +19,9 @@ import urllib.parse
 
 from playwright.sync_api import Error as PlaywrightError
 
-from collectors.common.browser import (close_quietly, fetch_json_many, is_closed_error, launch_chromium,
-                                       new_context_with_session, save_storage_state)
+from collectors.common.browser import (close_quietly, enable_resource_filter, fetch_json_many, is_closed_error,
+                                       launch_chromium, new_context_with_session, save_storage_state,
+                                       with_sign_in_resources)
 from collectors.common.textutil import mask_identity
 from collectors.reddit.api import BASE_URL
 
@@ -104,6 +105,7 @@ class RedditSession:
                 self.progress.pause(5)
         self.progress.pause(random.uniform(1.5, 3.0))
 
+    @with_sign_in_resources
     def sign_in(self, page, reason='', minutes=SIGN_IN_MINUTES):
         """Sign in on Reddit's sign-in page: the configured username and password are filled in, or a person signs
         in in the collector's window. Done when a new session cookie appears (or Reddit names the signed-in user);
@@ -252,6 +254,8 @@ def open_browser(playwright, settings, progress, log):
             session.sign_in(page, reason='Signing in only (--login-only)', minutes=minutes)
         session.save()   # the cookies Reddit refreshed while opening: saved even if the run is killed later
         progress.every(SAVE_EVERY_SECONDS, session.save, 'Saving the Reddit session')
+        if not settings.login_only:
+            enable_resource_filter(context, log)
     except BaseException:
         progress.use_sleep(None)
         close_quietly(browser)

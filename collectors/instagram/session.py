@@ -12,8 +12,9 @@ import re
 
 from playwright.sync_api import Error as PlaywrightError
 
-from collectors.common.browser import (close_quietly, is_storage_state_error, launch_chromium,  # noqa: F401
-                                       new_context_with_session, save_storage_state)
+from collectors.common.browser import (close_quietly, enable_resource_filter, is_storage_state_error,  # noqa: F401
+                                       launch_chromium, new_context_with_session, save_storage_state,
+                                       with_sign_in_resources)
 from collectors.common.textutil import mask_identity
 
 HOME_URL = 'https://www.instagram.com/'
@@ -71,6 +72,7 @@ class InstagramSession:
         self.log.warning('The saved Instagram session is missing or expired. Signing in...')
         self.login(page)
 
+    @with_sign_in_resources
     def login(self, page, minutes=SIGN_IN_MINUTES):
         stale = self.session_cookie()   # an expired sessionid can linger in the jar: success means a new one
         page.goto(LOGIN_URL, wait_until='domcontentloaded', timeout=NAVIGATION_TIMEOUT_MS)
@@ -196,6 +198,8 @@ def open_browser(playwright, settings, progress, log):
         session.ensure_logged_in(page)
         session.save()   # the cookies Instagram refreshed while opening: saved even if the run is killed later
         progress.every(SAVE_EVERY_SECONDS, session.save, 'Saving the Instagram session')
+        if not settings.login_only:
+            enable_resource_filter(context, log)
     except BaseException:
         progress.use_sleep(None)
         close_quietly(browser)

@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 import urllib.parse
 
-from collectors.common.browser import fetch_json_many
+from collectors.common.browser import enable_resource_filter, fetch_json_many
 from collectors.common.runtime import Progress
 from collectors.instagram import search as search_module
 from collectors.instagram.settings import Settings
@@ -23,7 +23,8 @@ except ImportError:   # pragma: no cover
 
 SEARCH_PAGE = """<!doctype html><html><head><meta charset="utf-8">
 <script type="application/json">{"require": [{"items": [{"code": "AAAAAAAAAAA", "media_type": 2, "like_count": 10,
- "comment_count": 4, "taken_at": 1795700000, "user": {"username": "alpha"}, "caption": {"text": "first #NEET"}}]}]}</script>
+ "comment_count": 4, "taken_at": 1795700000, "user": {"username": "alpha"}, "caption": {"text": "first #NEET"},
+ "video_versions": [{"url": "https://cdn.test/clip.mp4"}], "video_duration": 12.5}]}]}</script>
 </head><body style="min-height: 5000px"><div id="grid">
 <a href="/p/AAAAAAAAAAA/"><img alt="Video by alpha on November 26, 2026." src="https://cdn.test/a.jpg"></a>
 <a href="/p/CCCCCCCCCCC/"><img alt="Photo by someone. May be an image of text" src="https://cdn.test/c.jpg"></a>
@@ -105,6 +106,8 @@ class BrowserTests(unittest.TestCase):
                                         self.progress.log)
 
     def test_search_reads_the_grid_the_inline_json_the_scroll_responses_and_post_pages(self):
+        with mock.patch.dict('os.environ', {'SCRAPER_BLOCK_RESOURCES': '1'}):
+            enable_resource_filter(self.context, self.progress.log)
         result = self.searcher().run('#neet')
         self.assertEqual(result.query, 'neet')
         self.assertEqual(list(result.posts), ['AAAAAAAAAAA', 'CCCCCCCCCCC', 'BBBBBBBBBBB'])
@@ -112,12 +115,14 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual((first['media_type'], first['likes'], first['owner_username'], first['timestamp_unix']),
                          ('Video/Reel', 10, 'alpha', 1795700000))
         self.assertEqual((first['caption'], first['hashtags']), ('first #NEET', '#NEET'))
+        self.assertEqual((first['display_url'], first['video_url'], first['video_duration_sec']),
+                         ('https://cdn.test/a.jpg', 'https://cdn.test/clip.mp4', 12.5))
         self.assertEqual((scrolled['owner_username'], scrolled['likes'], scrolled['post_url']),
                          ('bravo', 5, 'https://www.instagram.com/reel/BBBBBBBBBBB/'), 'JSON captured while scrolling')
         self.assertEqual((details['owner_username'], details['likes'], details['comments']), ('charlie', 1200, 34))
         self.assertEqual(details['timestamp_unix'], 1780826400, 'the exact <time> replaces the day from the meta tag')
         self.assertGreaterEqual(result.responses, 2)
-        self.assertFalse(any('cdn.test' in url for url in self.requests if 'instagram' in url))
+        self.assertFalse(any('cdn.test' in url for url in self.requests))
         self.assertEqual(len(self.context.pages), 1, 'the detail page was closed')
         self.assertTrue(any(event[0] == 'stage' and event[1] == 'search' for event in self.reporter.events))
 

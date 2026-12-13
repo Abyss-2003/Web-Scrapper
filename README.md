@@ -52,6 +52,15 @@ All three read each post's comments as soon as the search finds it, keep only th
 `--days`: Indian Standard Time days, by default the last 2 days), write `posts.csv` and `comments.csv` into
 `--output-dir`, and continue where they stopped when run again on the same folder.
 
+### Browser resource filtering
+
+After sign-in, the collectors skip image and video downloads and scripts from known ad and analytics domains.
+Site scripts and API responses still supply post and comment data, including media URLs. The CSV columns and
+collection limits stay the same. To compare with normal loading or troubleshoot a page that depends on a skipped
+request, set `SCRAPER_BLOCK_RESOURCES=0` in the scraper worker's environment or the project's `.env` before starting it.
+Use the same topics and date window in separate runs, then compare elapsed time, post and comment IDs, and populated
+fields. Playwright disables the browser HTTP cache when request routing is active. [Playwright routing docs](https://playwright.dev/python/docs/api/class-browsercontext#browser-context-route)
+
 ### Sign-ins
 
 Every platform's sign-in is one Playwright session file in `auth\`: `x_auth.json`, `instagram_auth.json` and

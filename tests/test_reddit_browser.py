@@ -13,6 +13,7 @@ from unittest import mock
 import urllib.parse
 
 from collectors.common import csvio
+from collectors.common.browser import enable_resource_filter
 from collectors.common.runtime import Progress
 from collectors.reddit import api, session as session_module
 from collectors.reddit.api import ApiClient
@@ -210,6 +211,7 @@ class RedditBrowserTests(unittest.TestCase):
         # Every request the browser makes, routed or not: a redirect's target bypasses context.route and would go to
         # the real site, so tearDown fails the test if anything was not answered here.
         self.routed, self.seen = set(), []
+        self.filtered = set()
         self.context.on('request', lambda request: self.seen.append(request.url))
         self.page = self.context.new_page()
         self.reporter = RecordingReporter()
@@ -218,7 +220,8 @@ class RedditBrowserTests(unittest.TestCase):
         self.addCleanup(self.context.close)
 
     def tearDown(self):
-        leaked = sorted({url for url in self.seen if url not in self.routed and not url.startswith(('data:', 'about:'))})
+        leaked = sorted({url for url in self.seen if url not in self.routed | self.filtered
+                         and not url.startswith(('data:', 'about:'))})
         self.assertEqual(leaked, [], 'requests that bypassed the fake site (they would reach the real reddit.com)')
 
     def html(self, route, body, status=200):
@@ -283,7 +286,13 @@ class RedditBrowserTests(unittest.TestCase):
         self.assertEqual(third['num_comments'], 0)
 
     def test_comment_page_reads_the_post_and_the_whole_tree_after_loading_more(self):
-        answer = self.client().get(api.comments_url('p1', 'https://www.reddit.com/r/india/comments/p1/a_title/'), expand_limit=0)
+        with mock.patch.dict('os.environ', {'SCRAPER_BLOCK_RESOURCES': '1'}):
+            enable_resource_filter(self.context, self.progress.log)
+        preview = 'https://external-preview.redd.it/x.gif?width=240'
+        with self.page.expect_event('requestfailed', predicate=lambda request: request.url == preview) as failed:
+            answer = self.client().get(api.comments_url('p1', 'https://www.reddit.com/r/india/comments/p1/a_title/'), expand_limit=0)
+        self.assertNotIn(preview, self.routed, 'the GIF did not reach the fake server')
+        self.filtered.add(failed.value.url)
         post_listing, comment_listing = answer['data']
         post = post_listing['data']['children'][0]['data']
         self.assertEqual((post['id'], post['score'], post['num_comments'], post['created_utc']), ('p1', 74, 97, 1794562465))

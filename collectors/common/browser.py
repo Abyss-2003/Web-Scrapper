@@ -1,7 +1,10 @@
 """Playwright helpers shared by browser-based collectors."""
 
 import os
+from functools import wraps
 from pathlib import Path
+from urllib.parse import urlsplit
+from weakref import WeakSet
 
 from playwright.sync_api import Error as PlaywrightError
 
@@ -9,6 +12,11 @@ from playwright.sync_api import Error as PlaywrightError
 CLOSED_MARKERS = ('has been closed', 'target closed', 'browser has been closed', 'connection closed')
 
 TEXT_SNIPPET_CHARS = 600   # how much of a non-JSON answer (an HTML block page) is returned for classification
+
+TRACKING_SCRIPT_DOMAINS = ('doubleclick.net', 'google-analytics.com', 'googlesyndication.com', 'googletagmanager.com')
+VIDEO_DOMAINS = ('video.twimg.com', 'cdninstagram.com', 'fbcdn.net', 'v.redd.it')
+VIDEO_FILE_EXTENSIONS = ('.mp4', '.m4s', '.webm', '.ts')
+_sign_in_pages = WeakSet()
 
 FETCH_JSON_SCRIPT = """async ([urls, headers, csrfCookie, csrfHeader, timeoutMs, stagger, exposeHeaders, snippetChars]) => {
     const jar = {};
@@ -90,6 +98,63 @@ def new_context_with_session(browser, auth_file, log, platform, **options):
             raise
         log.warning(f'The saved {platform} session file could not be read ({error}); continuing without it.')
         return browser.new_context(**options)
+
+
+def _matches_domain(host, domains):
+    return any(host == domain or host.endswith('.' + domain) for domain in domains)
+
+
+def _is_optional_request(request):
+    kind = request.resource_type
+    if kind == 'image':
+        return True
+    if kind not in ('media', 'script', 'fetch', 'xhr'):
+        return False
+    url = urlsplit(request.url)
+    path = url.path.lower()
+    if kind == 'media':
+        return not path.endswith(('.m3u8', '.mpd'))   # keep player manifests and their metadata
+    host = url.hostname or ''
+    if kind == 'script':
+        return _matches_domain(host, TRACKING_SCRIPT_DOMAINS)
+    # Players can fetch segments via JavaScript. Keep manifests and metadata/API responses available.
+    return path.endswith(VIDEO_FILE_EXTENSIONS) and _matches_domain(host, VIDEO_DOMAINS)
+
+
+def _filter_page_resource(route):
+    request = route.request
+    if _is_optional_request(request):
+        try:
+            page = request.frame.page
+        except PlaywrightError:
+            # A service worker request may have no frame. Leave it available to the site.
+            pass
+        else:
+            if page not in _sign_in_pages:
+                return route.abort('blockedbyclient')
+    return route.fallback()
+
+
+def enable_resource_filter(context, log):
+    """Skip asset downloads in every collector tab after the initial sign-in."""
+    if os.environ.get('SCRAPER_BLOCK_RESOURCES', '1') == '0':
+        return
+    context.route('**/*', _filter_page_resource)
+    log.info('Skipping image and video downloads and known ad and analytics scripts during collection.')
+
+
+def with_sign_in_resources(method):
+    """Keep all resources available on a tab while it signs in again during collection."""
+    @wraps(method)
+    def sign_in(session, page, *args, **kwargs):
+        if page in _sign_in_pages:
+            return method(session, page, *args, **kwargs)
+        _sign_in_pages.add(page)
+        try:
+            return method(session, page, *args, **kwargs)
+        finally:
+            _sign_in_pages.discard(page)
+    return sign_in
 
 
 def close_quietly(browser):

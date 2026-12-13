@@ -50,6 +50,9 @@
     const userText = text(first('[data-testid="User-Name"]')).split('\n').map(s => s.trim()).filter(Boolean);
     const quoteLink = quotes[0]?.querySelector('a[href*="/status/"]');
     const video = first('video');
+    // A source can already be in the markup even when the video download is skipped.
+    const videoUrl = video && [video.currentSrc, video.src, ...Array.from(video.querySelectorAll('source[src]'), s => s.src)]
+      .find(src => /^https?:/.test(src));
     return {
       post_id: match?.[2] || '', username: match?.[1] || '', display_name: userText[0] || '',
       posted_at: time?.getAttribute('datetime') || '',
@@ -63,7 +66,7 @@
       quoted_post_url: quoteLink?.href || '',
       truncated: !!first('[data-testid="tweet-text-show-more-link"]'),
       images: own('[data-testid="tweetPhoto"] img').map(img => img.currentSrc || img.src).filter(Boolean),
-      video: video?.currentSrc?.match(/^https?:/) ? video.currentSrc : (video ? 'video' : ''),
+      video: videoUrl || (video ? 'video' : ''),
       after_discover_more: !!(discover && (discover.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING)),
     };
   });
