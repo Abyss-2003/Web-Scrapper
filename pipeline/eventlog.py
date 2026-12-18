@@ -44,6 +44,14 @@ def utc_offset_label():
 LEVELS = {'debug': 10, 'info': 20, 'warning': 30, 'error': 40, 'critical': 50}
 MAX_FILE_BYTES = 50_000_000
 MAX_LINE_CHARS = 4000
+# Also print the collectors' raw output lines to the console (they always go to the log files). '0' turns it off.
+ECHO_AGENT_LINES = os.environ.get('PIPELINE_ECHO_AGENT_LINES', '1') == '1'
+# Google Cloud (Cloud Run, GKE, a VM with the Ops Agent) reads the console, not files, and understands one JSON object
+# per line with 'severity' and 'message'. 'gcp' prints that; 'text' prints plain lines. By default it switches itself
+# on when running on Cloud Run (K_SERVICE), Cloud Run jobs (CLOUD_RUN_JOB) or GKE (KUBERNETES_SERVICE_HOST).
+CONSOLE_FORMAT = os.environ.get('PIPELINE_LOG_FORMAT') or (
+    'gcp' if any(os.environ.get(name) for name in ('K_SERVICE', 'CLOUD_RUN_JOB', 'KUBERNETES_SERVICE_HOST')) else 'text')
+_GCP_SEVERITY = {'debug': 'DEBUG', 'info': 'INFO', 'warning': 'WARNING', 'error': 'ERROR', 'critical': 'CRITICAL'}
 
 _ERRORISH = re.compile(r'(?i)\b(traceback|exception|error|fatal|critical|failed|crash(ed)?)\b')
 _WARNISH = re.compile(r'(?i)\b(warn(ing)?|retry(ing)?|rate[- ]?limit(ed)?|timeout|timed out|waiting|stalled|429)\b')
@@ -185,7 +193,7 @@ class EventLog:
                     subscriber.put_nowait(event)
                 except queue.Full:
                     pass  # a slow dashboard tab misses log lines; it still gets full state snapshots
-        if self.console and LEVELS[level] >= self.console_level and kind != 'agent_line':
+        if self.console and LEVELS[level] >= self.console_level and (kind != 'agent_line' or ECHO_AGENT_LINES):
             self._print(event)
         return event
 
@@ -208,11 +216,26 @@ class EventLog:
             self._write(self._text, ''.join(stamp + line + '\n' for line in body))
         if self.console and LEVELS.get(level, 20) >= self.console_level:
             for line in body:
+                if CONSOLE_FORMAT == 'gcp':
+                    if line != RULE:
+                        self._print_text(json.dumps({'severity': _GCP_SEVERITY.get(level, 'INFO'), 'message': line,
+                                                     'run_id': self.run_id}, ensure_ascii=False))
+                    continue
                 self._print_text(f'{local_stamp():%H:%M:%S} | {level.upper():<7} | {line}')
 
     def _print(self, event):
         where = f'[{event["platform"]}] ' if event.get('platform') else ''
-        self._print_text(f'{local_stamp(event.get("ts")):%H:%M:%S} | {event["level"].upper():<7} | {where}{event["msg"]}')
+        msg = event['msg']
+        if event.get('kind') == 'agent_line':   # the collector's own 'HH:MM:SS | LEVEL | ' prefix would repeat
+            msg = _COLLECTOR_PREFIX.sub('', msg, count=1)
+        if CONSOLE_FORMAT == 'gcp':
+            labels = {key: str(event[key]) for key in ('platform', 'task_id', 'component', 'kind') if event.get(key)}
+            entry = {'severity': _GCP_SEVERITY.get(event['level'], 'INFO'), 'message': f'{where}{msg}',
+                     'run_id': event.get('run_id'), 'seq': event.get('seq'), 'topic': event.get('topic'),
+                     'logging.googleapis.com/labels': labels}
+            return self._print_text(json.dumps({k: v for k, v in entry.items() if v not in (None, '')},
+                                               ensure_ascii=False, default=str))
+        self._print_text(f'{local_stamp(event.get("ts")):%H:%M:%S} | {event["level"].upper():<7} | {where}{msg}')
 
     @staticmethod
     def _print_text(text):

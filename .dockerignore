@@ -1,0 +1,15 @@
+.git
+.github
+.vscode
+.claude
+.venv
+venv
+__pycache__
+*.pyc
+.env
+accounts.json
+auth/
+data/
+output/
+*.pdf
+tests/

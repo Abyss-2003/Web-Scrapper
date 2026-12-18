@@ -97,6 +97,8 @@ class DashboardServer:
                     name = host.rsplit(':', 1)[0] if host.count(':') == 1 else host
                 if not name or name in outer.allowed_hosts:
                     return True
+                if os.environ.get('K_SERVICE') and name.endswith('.run.app'):
+                    return True      # Cloud Run's own address (access is already checked by Google's IAM)
                 try:
                     ipaddress.ip_address(name)
                     return True      # direct IP access (LAN / VPN) is fine; foreign domain names are not

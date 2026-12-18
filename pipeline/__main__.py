@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -72,6 +73,12 @@ def cmd_up(args, config_file=None, extra_overrides=None):
     from pipeline.controlplane import ControlPlane
     from pipeline.server import DashboardServer
     overrides = dict(extra_overrides or {})
+    # Server / container runs (Google Cloud Run, Docker): settings from the environment, so one pipeline.json serves
+    # both the laptop and the cloud.
+    if os.environ.get('PIPELINE_DATA_DIR'):
+        overrides['data_dir'] = os.environ['PIPELINE_DATA_DIR']
+    if os.environ.get('K_SERVICE') or os.environ.get('PIPELINE_SERVER_MODE') == '1':
+        overrides.setdefault('policies', {})['exit_when_dashboard_closed'] = False   # nobody keeps a tab open there
     server = {}
     if args.host:
         server['host'] = args.host
@@ -127,8 +134,9 @@ def cmd_up(args, config_file=None, extra_overrides=None):
         raise ConfigError('No topics: put them in pipeline.json ("topics"), pass --topics "first topic" "second", '
                           'or --topics-file topics.txt.')
     cp = ControlPlane(config, manifests, topics=topics, resume=args.resume, run_name=getattr(args, 'name', None))
+    extra_hosts = [name.strip() for name in os.environ.get('PIPELINE_ALLOWED_HOSTS', '').split(',') if name.strip()]
     httpd = DashboardServer(cp, config['server']['host'], config['server']['port'],
-                            allowed_hosts=config['server'].get('allowed_hosts'))
+                            allowed_hosts=[*(config['server'].get('allowed_hosts') or []), *extra_hosts])
     httpd.start()
     cp.start()
     remote = [name for name, manifest in manifests.items() if manifest.get('mode') == 'remote']
@@ -166,6 +174,13 @@ def cmd_up(args, config_file=None, extra_overrides=None):
     print('=' * 78 + '\n', flush=True)
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(httpd.url)).start()
+    def _on_sigterm(signum, frame):   # Cloud Run, Docker and systemd stop a program with SIGTERM
+        cp.exit_reason = 'Stop signal (SIGTERM) received'
+        cp.exit_requested.set()
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except (ValueError, OSError):
+        pass
     try:
         while not cp.stopping.wait(0.5):
             if cp.exit_requested.is_set():

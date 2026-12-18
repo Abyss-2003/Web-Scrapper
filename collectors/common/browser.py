@@ -66,9 +66,14 @@ def is_closed_error(error):
     return isinstance(error, PlaywrightError) and any(marker in str(error).lower() for marker in CLOSED_MARKERS)
 
 
-def launch_chromium(playwright, channel='chrome', headless=False):
+def launch_chromium(playwright, channel='chrome', headless=None):
     """Launch installed Google Chrome by default (nothing extra to download); fall back to Playwright's own
-    Chromium when that browser is not installed. Returns (browser, what was launched)."""
+    Chromium when that browser is not installed. Returns (browser, what was launched).
+
+    headless: True or False, or None to follow SCRAPER_HEADLESS (1 = no window; the default 0 shows the window).
+    On a server without a screen (Google Cloud) set SCRAPER_HEADLESS=1, or run under a virtual display."""
+    if headless is None:
+        headless = os.environ.get('SCRAPER_HEADLESS', '0') == '1'
     if channel and channel != 'chromium':
         try:
             return playwright.chromium.launch(channel=channel, headless=headless), channel
