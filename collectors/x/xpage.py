@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
 
-CARD = 'article[data-testid="tweet"]'
+CARD = 'article[data-testid="tweet"], main article:has(a[href*="/status/"])'
 EMPTY_SEARCH = '[data-testid="emptyState"]'
 ERROR_TEXT = re.compile(r'something went wrong', re.I)
 RETRY_LABEL = re.compile(r'^\s*retry\s*$', re.I)
@@ -56,13 +56,32 @@ def visible(page, selector):
         return False
 
 
+def has_session_cookie(page):
+    try:
+        return any(cookie.get('name') == 'auth_token' and cookie.get('value')
+                   and str(cookie.get('domain', '')).lstrip('.').lower() in
+                   ('x.com', 'www.x.com', 'twitter.com', 'www.twitter.com')
+                   for cookie in page.context.cookies())
+    except (AttributeError, PlaywrightError, TypeError):
+        return False
+
+
+def has_timeline_post(page):
+    return visible(page, CARD) or visible(page, 'main article a[href*="/status/"]')
+
+
 def signed_in(page):
     """X's signed-in navigation is on screen (a guest shell or a sign-in dialog shows it without the account
     controls, so both are needed)."""
     if page.is_closed() or is_auth_page(page) or visible(page, f'{PASSWORD_INPUT}, {IDENTIFIER_INPUT}'):
         return False
-    return visible(page, '[data-testid="AppTabBar_Home_Link"]') and visible(
-        page, '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="AppTabBar_Profile_Link"]')
+    if visible(page, '[data-testid="AppTabBar_Home_Link"]') and visible(
+        page, '[data-testid="SideNav_AccountSwitcher_Button"], [data-testid="AppTabBar_Profile_Link"]'):
+        return True
+    # X can change its navigation test IDs or redirect Home while keeping the authenticated timeline available.
+    host = (urlsplit(page.url).hostname or '').lower()
+    return host in ('x.com', 'www.x.com', 'twitter.com', 'www.twitter.com') \
+        and has_session_cookie(page) and has_timeline_post(page)
 
 
 def login_state(page):

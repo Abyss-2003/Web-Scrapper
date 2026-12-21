@@ -21,7 +21,9 @@
   // A thread page ends with "Discover more": posts X recommends, not replies. Cards after it are marked.
   const discover = Array.from(document.querySelectorAll('h2, [role="heading"]'))
     .find(node => /^\s*discover more\s*$/i.test(node.innerText || ''));
-  return Array.from(document.querySelectorAll('article[data-testid="tweet"]')).map(card => {
+  return Array.from(document.querySelectorAll(
+    'article[data-testid="tweet"], main article:has(a[href*="/status/"])'
+  )).map(card => {
     const quotes = Array.from(card.querySelectorAll('[data-testid="quoteTweet"], div[role="link"]'))
       .filter(n => n.matches('[data-testid="quoteTweet"]') ||
         (n.querySelector('[data-testid="tweetText"]') && n.querySelector('[data-testid="User-Name"]')));

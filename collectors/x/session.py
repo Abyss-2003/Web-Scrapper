@@ -18,6 +18,7 @@ from dataclasses import dataclass
 import random
 import re
 import time
+from urllib.parse import urlsplit
 
 from playwright.sync_api import Error as PlaywrightError
 
@@ -116,6 +117,11 @@ class XSession:
         if state == 'signed_in' and not force:
             self.log.info('Signed in to X with the saved session.')
             return
+        path = urlsplit(page.url).path or '/'
+        self.log.warning(
+            f'X Home was not recognized as signed in (state={state}, path={path}, '
+            f'timeline_post_visible={xpage.has_timeline_post(page)}, '
+            f'session_cookie={xpage.has_session_cookie(page)}).')
         if state == 'login_limited':
             raise self._limited('nothing was typed')
         waiting = self._limit_remaining()

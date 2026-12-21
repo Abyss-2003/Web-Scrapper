@@ -103,8 +103,8 @@ class LatestSearch:
                         continue
                     return self.give_up(retrier)
                 if self.report.segments == 1 and not self.posts:
-                    self.log.error('No post cards appeared before the search wait expired (X search page showed no '
-                                   'posts: an error page or a very slow load).')
+                    self.log.error('No post cards appeared before the search wait expired.')
+                    self.log.warning(f'Search DOM signals: {self._dom_signals()}')
                     return 'no_cards'
                 return 'exhausted'
             if page.locator(xpage.CARD).count():
@@ -119,6 +119,24 @@ class LatestSearch:
                 return 'exhausted'
             if retrier.retry(page, 'search result loading') is None:
                 return self.give_up(retrier)
+
+    def _dom_signals(self):
+        try:
+            return self.page.evaluate("""() => ({
+              path: location.pathname,
+              tweetCards: document.querySelectorAll('article[data-testid="tweet"]').length,
+              statusArticles: document.querySelectorAll('main article a[href*="/status/"]').length,
+              emptySearch: !!document.querySelector('[data-testid="emptyState"]'),
+              retryButton: Array.from(document.querySelectorAll('button')).some(
+                button => /^\\s*retry\\s*$/i.test(button.innerText || '')
+              ),
+              errorMessage: /something went wrong/i.test(document.body.innerText || ''),
+              loginForm: !!document.querySelector('input[type="password"], input[autocomplete~="username"]')
+            })""")
+        except PlaywrightError as error:
+            if is_closed_error(error):
+                raise
+            return f'unavailable ({type(error).__name__})'
 
     def give_up(self, retrier):
         summary = (f'X kept answering with "Something went wrong. Try reloading." after {len(retrier.backoff)} '

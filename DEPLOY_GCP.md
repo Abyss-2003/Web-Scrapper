@@ -37,6 +37,14 @@ gcloud secrets create ws-x-auth         --data-file=auth/x_auth.json
 
 Give the service account that Cloud Run uses the role `Secret Manager Secret Accessor`
 (by default `PROJECT_NUMBER-compute@developer.gserviceaccount.com`).
+The BNN backend's `bhb-generator` and `tributary-scraper` Cloud Run Jobs use the same four secret names
+(`ws-accounts`, `ws-instagram-auth`, `ws-reddit-auth`, `ws-x-auth`) and runtime service account.
+The `bhb-generator` job also copies the backend service's configured environment variables and
+Secret Manager references at deploy time. The backend service account needs `roles/run.invoker` on
+both jobs; the repository Cloud Build configuration grants these bindings during deployment. The
+scraper job returns its collected comments to the backend using a Cloud Run identity token, so no
+callback secret is needed. Article generation and scraping run in jobs; the API service only starts
+them and does not require always-allocated CPU.
 
 ## 2. Deploy
 

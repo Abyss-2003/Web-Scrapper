@@ -73,6 +73,7 @@ class CardTests(unittest.TestCase):
 
     def test_the_page_script_is_shipped(self):
         self.assertIn('article[data-testid="tweet"]', cards.EXTRACT_SCRIPT)
+        self.assertIn('main article:has(a[href*="/status/"])', cards.EXTRACT_SCRIPT)
         self.assertIn('after_discover_more', cards.EXTRACT_SCRIPT)
 
 
@@ -182,6 +183,54 @@ class RateLimitTests(unittest.TestCase):
 
 
 class SessionFileTests(unittest.TestCase):
+    def test_signed_in_home_timeline_is_recognized_when_navigation_test_ids_change(self):
+        page = mock.Mock()
+        page.url = 'https://x.com/home'
+        page.is_closed.return_value = False
+        page.context.cookies.return_value = [{'name': 'auth_token', 'value': 'present', 'domain': '.x.com'}]
+
+        def locator(selector):
+            item = mock.Mock()
+            item.first = item
+            item.is_visible.return_value = selector in (xpage.CARD, 'main article a[href*="/status/"]')
+            return item
+
+        page.locator.side_effect = locator
+        self.assertTrue(xpage.signed_in(page))
+
+        page.url = 'https://x.com/i/flow/login'
+        self.assertFalse(xpage.signed_in(page))
+
+    def test_signed_in_timeline_is_recognized_after_home_redirect(self):
+        page = mock.Mock()
+        page.url = 'https://x.com/'
+        page.is_closed.return_value = False
+        page.context.cookies.return_value = [{'name': 'auth_token', 'value': 'present', 'domain': '.x.com'}]
+
+        def locator(selector):
+            item = mock.Mock()
+            item.first = item
+            item.is_visible.return_value = selector == 'main article a[href*="/status/"]'
+            return item
+
+        page.locator.side_effect = locator
+        self.assertTrue(xpage.signed_in(page))
+
+    def test_timeline_without_an_x_session_cookie_is_not_signed_in(self):
+        page = mock.Mock()
+        page.url = 'https://x.com/home'
+        page.is_closed.return_value = False
+        page.context.cookies.return_value = []
+
+        def locator(selector):
+            item = mock.Mock()
+            item.first = item
+            item.is_visible.return_value = selector == xpage.CARD
+            return item
+
+        page.locator.side_effect = locator
+        self.assertFalse(xpage.signed_in(page))
+
     def test_only_a_signed_in_browser_is_saved(self):
         folder = Path(tempfile.mkdtemp(prefix='x_session_'))
         auth = folder / 'auth' / 'x_auth.json'
@@ -217,6 +266,7 @@ class LoginLimitTests(unittest.TestCase):
         self.assertTrue(auth.with_name('x_auth.json.login-limited').is_file())
         self.assertGreater(session._limit_remaining(), (session_module.LOGIN_LIMIT_HOURS - 1) * 3600)
         page = mock.Mock()
+        page.url = 'https://x.com/i/flow/login'
         with mock.patch.object(session, 'open_home', return_value='identifier'),                 mock.patch.object(session, 'sign_in') as sign_in:
             with self.assertRaises(LoginError) as raised:
                 session.ensure_signed_in(page)
