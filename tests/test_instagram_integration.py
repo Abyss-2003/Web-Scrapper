@@ -216,9 +216,13 @@ class TopicsFileTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, 'not UTF-8'):
             load_topics_file(folder / 'ansi.txt')
 
-    def test_the_projects_topic_list_loads(self):
-        topics = load_topics_file(ROOT / 'topics.txt')
-        self.assertGreater(len(topics), 50)
+    def test_large_topic_list_loads_in_order_with_repeats_removed(self):
+        expected = [f'Exam result {number}' for number in range(98)]
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'topics.txt'
+            path.write_text('\n'.join(expected + ['EXAM   RESULT 0', 'exam result 97']), encoding='utf-8')
+            topics = load_topics_file(path)
+        self.assertEqual(topics, expected)
         self.assertEqual(len(topics), len(unique_topics(topics)))
 
 

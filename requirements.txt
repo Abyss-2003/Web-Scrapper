@@ -2,5 +2,10 @@
 # The control plane, workers, merger and dashboard use only the Python standard library (3.10+).
 playwright==1.64.0
 
+# Post-run comment analysis. VADER includes its lexicon, so offline analysis needs no downloads.
+vaderSentiment==3.3.2
+requests>=2.32.4,<3
+pymongo>=4.8,<5
+
 # Optional: Claude explains errors that no built-in rule recognises.
 # anthropic

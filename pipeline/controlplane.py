@@ -11,7 +11,7 @@ Healing loop, every second:
   - local workers that die are restarted; collected data is merged into one dataset while it arrives
     (every live_merge_seconds) and once more when tasks finish or the run is stopped
 
-Continuous runs (--continuous) have no end of their own: a topic that finishes rests continuous_pause_seconds
+Continuous runs (--continuous) repeat within the run limits: a topic that finishes rests continuous_pause_seconds
 and starts its next pass, picking up new posts and comments, until someone clicks Stop & save (or presses
 Ctrl+C). Stopping lets the collectors save, then merges everything one last time.
 """
@@ -761,6 +761,9 @@ class ControlPlane:
             return {'task': None, 'reason': f'platform {platform} is not enabled in this run'}
         lease = float(self.policies['lease_seconds'])
         with self.lock:
+            limit = self._run_limit(time.time())
+            if limit:
+                return {'task': None, 'reason': limit}
             for task in self._task_list(platform, {TaskState.RUNNING}):
                 if task['worker_id'] == worker['worker_id']:
                     self._attempt_lost(task, f'worker {worker["worker_id"]} restarted during the task')
@@ -1521,6 +1524,8 @@ class ControlPlane:
         rows = summary['rows'].get('comments', 0)
         with self.lock:
             merge = self.state['merge']
+            if rows > before:
+                self.state['last_comment_ts'] = time.time()
             merge.update(status='done', last_at=utc_now_iso(), outputs=summary['outputs'], rows=rows,
                          post_rows=summary['rows'].get('posts', 0), warnings=summary['warnings'][-50:], error=None,
                          runs=merge.get('runs', 0) + 1, missing=summary['missing'], live=live,
@@ -1629,10 +1634,42 @@ class ControlPlane:
                       f'everything collected', kind='run', level='warning')
         self.exit_requested.set()
 
+    def record_analysis_counts(self, youtube, relevant):
+        with self.lock:
+            if youtube > self.state.get('youtube_rows', 0):
+                self.state['last_comment_ts'] = time.time()
+            self.state.update(youtube_rows=youtube, relevant_comments=relevant)
+            self.store.mark_dirty()
+
+    def _run_limit(self, now):
+        """Check the original run clock, including time away between resumes."""
+        started = self.state['created_ts']
+        runtime = self.policies.get('max_runtime_minutes', 1440)
+        if now - started >= runtime * 60:
+            return f'Run reached its {runtime}-minute collection limit'
+        rows = (self.state['merge'].get('rows') or 0) + self.state.get('youtube_rows', 0)
+        maximum = self.policies.get('max_comments', 0)
+        if maximum and rows >= maximum:
+            return f'Collected {rows} comments (limit {maximum})'
+        relevant = self.state.get('relevant_comments', 0)
+        goal = self.policies.get('max_relevant_comments', 0)
+        if goal and relevant >= goal:
+            return f'Groq retained {relevant} relevant comments (limit {goal})'
+        idle = self.policies.get('no_new_comments_minutes', 0)
+        if idle and now - self.state.get('last_comment_ts', started) >= idle * 60:
+            return f'No increase in collected comments for {idle} minutes'
+
     def tick(self):
         now = time.time()
         self._check_dashboard_closed(now)
         with self.lock:
+            reason = self._run_limit(now)
+            if reason and not self.exit_requested.is_set():
+                self.exit_reason = reason
+                self.exit_requested.set()
+                self.log.emit(reason, kind='run')
+            if reason:
+                return
             for task in self._task_list(states={TaskState.RUNNING}):
                 if (task['lease_expires'] or 0) < now:
                     worker = self.state['workers'].get(task['worker_id'] or '', {})

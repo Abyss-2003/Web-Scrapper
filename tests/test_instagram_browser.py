@@ -85,7 +85,9 @@ class BrowserTests(unittest.TestCase):
             return route.abort()
         query = urllib.parse.parse_qs(url.query).get('q', [''])[0]
         if url.path == '/explore/search/keyword/':
-            return route.fulfill(content_type='text/html', body=EMPTY_PAGE if ' ' in query else SEARCH_PAGE)
+            return route.fulfill(content_type='text/html', body=EMPTY_PAGE if query == 'empty' else SEARCH_PAGE)
+        if url.path == '/explore/tags/empty/':
+            return route.fulfill(content_type='text/html', body=SEARCH_PAGE)
         if url.path == '/api/v1/test/more/':
             return route.fulfill(content_type='application/json', body=json.dumps(MORE_JSON))
         if url.path == '/p/CCCCCCCCCCC/':
@@ -151,13 +153,21 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(result.scrolls, 4, 'one scroll with a new post, then 3 without: the end of the results')
         self.assertEqual(len(result.posts), 3)
 
-    def test_keyword_with_spaces_is_searched_again_without_them(self):
+    def test_keyword_search_removes_spaces_and_stops_on_success(self):
         result = self.searcher().run('ne et')
         self.assertEqual(result.query, 'neet')
         self.assertEqual(len(result.posts), 3)
         searched = [urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)['q'][0] for url in self.requests
                     if '/explore/search/keyword/' in url]
-        self.assertEqual(searched, ['ne et', 'neet'])
+        self.assertEqual(searched, ['neet'])
+        self.assertFalse(any('/explore/tags/' in url for url in self.requests))
+
+    def test_empty_keyword_search_falls_back_to_compact_hashtag(self):
+        result = self.searcher(scrolls=0).run('em pty')
+        self.assertEqual(result.query, 'empty')
+        self.assertEqual(len(result.posts), 2)
+        self.assertEqual([url.split('/explore/')[1] for url in self.requests if '/explore/' in url],
+                         ['search/keyword/?q=empty', 'tags/empty/'])
 
     def test_fetch_json_many_sends_cookies_headers_and_reports_failures(self):
         self.page.goto('https://www.instagram.com/')

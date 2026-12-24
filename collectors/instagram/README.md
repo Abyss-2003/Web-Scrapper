@@ -91,7 +91,7 @@ re-open posts that already finished; delete `comments_state.json` to fetch them 
 1. **Sign in** (`session.py`): reuse the saved session, else sign in (automatically or by hand), then save it.
 2. **Search** (`search.py`): open `explore/search/keyword/?q=<topic>` (`#` and `@` removed), scroll until no new
    posts appear 3 times in a row, or after `--scrolls` scrolls, keeping every JSON response the page loads plus
-   the grid links. A keyword with spaces that finds nothing is searched once more without spaces. **The posts of
+   the grid links. The search removes spaces and tries the hashtag page if the keyword yields no posts. **The posts of
    the first screen, and those each scroll reveals, get their comments right away** (step 4, in a second tab, so
    the search tab keeps its place), before the next scroll: comments reach `comments.csv` from the first minute.
 3. **Details** (`search.py`, `posts.py`): posts still missing owner, date or counts are opened; the post page's JSON, then its meta description, fill the gaps.

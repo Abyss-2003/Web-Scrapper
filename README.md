@@ -3,7 +3,8 @@
 Give it a topic (or a list). One collector per platform finds the posts about it and collects their **comments**,
 all three in parallel. A control plane keeps them running (retries, hang detection,
 rate-limit waits, circuit breakers), explains every error with its fix, and merges everything into **one CSV**.
-A live dashboard shows progress and which part is down.
+A live dashboard shows progress and which part is down. Incremental [comment analysis](#comment-analysis)
+combines the merged reactions with YouTube comments and replies.
 
 - Design: [ARCHITECTURE.md](ARCHITECTURE.md)
 - The contract a collector meets and the SDK: [INTEGRATION_GUIDE.md](INTEGRATION_GUIDE.md)
@@ -37,7 +38,7 @@ copy accounts.example.json accounts.json     # the three accounts, for automatic
 ```
 
 Or double-click `run_pipeline.cmd` (topics from `pipeline.json`). X, Instagram and Reddit are enabled.
-`--topics-file topics.txt` runs a whole keyword list (one per line; `topics.txt` holds the project's 98 topics),
+`--topics-file topics.txt` runs your own UTF-8 keyword list (one topic per line),
 and `--only x` runs a single platform.
 
 Each collector also runs on its own, one topic at a time (see its README):
@@ -107,6 +108,8 @@ data/runs/<run_id>/
   unified/comments_all.csv      <- all platforms and topics, one schema (the deliverable)
   unified/posts_all.csv            posts, when collectors provide them
   unified/merge_manifest.json      rows per platform/topic, column mapping, warnings, missing tasks
+  analysis/cache.sqlite3           local scores, validated classifications and summaries
+  raw/youtube/<topic>/comments.json   saved YouTube comments and replies for analysis
   topics/<topic>/comments.csv      one topic's rows from every platform (same columns as unified/), and posts.csv
   topics/<topic>/comments_with_related.csv   the topic plus its related topics, each row once (and posts_...)
   raw/<platform>/<topic>/          each collector's own files, untouched
@@ -125,6 +128,179 @@ selected (or the run folder before the first merge); each topic in the task tabl
 browser. Tip: set `"data_dir"` in `pipeline.json` to a folder outside OneDrive (e.g. `C:/pipeline-data`) so syncing
 never locks files mid-run.
 
+## Automatic stopping
+
+Every run, including continuous runs, stops collection after 24 hours by default.
+Resuming keeps the original start time. Set these whole numbers in the project `.env`
+before starting. Runtime must be positive. Zero disables each optional limit.
+
+```dotenv
+PIPELINE_MAX_RUNTIME_MINUTES=1440
+PIPELINE_MAX_COMMENTS=0
+PIPELINE_MAX_RELEVANT_COMMENTS=0
+PIPELINE_NO_NEW_COMMENTS_MINUTES=0
+```
+
+The first enabled limit reached requests graceful shutdown. The final merge, pending analysis
+and database writes can extend past the collection deadline. Normal task limits still apply.
+Total comments count merged scraper rows plus the latest analyzed YouTube snapshot sizes.
+Relevant comments count retained Groq labels across parent topics, excluding local-only scores.
+YouTube and relevance counts require live analysis. Counts update in batches and may overshoot.
+The idle timer begins at run creation and resets when merged rows or YouTube counts increase.
+Allow enough time for the first merge and provider calls when enabling this limit.
+
+## MongoDB News drafts
+
+Install `requirements.txt` and set these values in the project `.env` before starting a run.
+Use your BNN database name. This example uses a local database.
+
+```dotenv
+PIPELINE_MONGODB_URI=mongodb://127.0.0.1:27017
+PIPELINE_MONGODB_DATABASE=bnn
+```
+
+Leaving the URI blank disables live analysis. The database setting can be omitted if the URI names the
+database. Keep credentials out of Git. Use a database user with read and write access to `news`.
+
+Live analysis directly updates one Bolta Hai Bharat draft per run and parent topic
+with retained comments. A deterministic ObjectId keeps retries idempotent. Each newer snapshot
+refreshes the draft's summary, content, article, tags, available sources and `pulseAnalysis`.
+Publish only after the run if you want all updates. Published articles are left alone.
+Raw scraper comments and diagnostics stay outside the News document.
+
+After a failed write the worker retries the latest report after a minute, on a new report or
+at shutdown. Pending writes are held in memory. A persistent failure returns a nonzero exit
+code at shutdown. Run `python -m pipeline analyze --run RUN_ID` to rebuild from the merged
+comments and cache and write to MongoDB. This can make fresh provider requests.
+`--offline` previews counts in the console without writing to MongoDB.
+
+Install `mongomock` to run the in-memory database tests.
+
+## Comment analysis
+
+Install the current `requirements.txt` in the virtual environment. For online analysis, set these in the
+environment or in the git-ignored `.env` next to `pipeline.json`. Environment variables take precedence.
+
+```dotenv
+YOUTUBE_API_KEY=your-youtube-data-api-key
+GROQ_API_KEY=your-groq-key
+```
+
+```powershell
+# Collect, merge and analyze while scraping
+.\run_pipeline.cmd --topics "NEET paper leak"
+
+# Collect and merge with analysis disabled
+.\run_pipeline.cmd --topics "NEET paper leak" --no-analysis
+
+# Analyze the latest merged run, or replace latest with a run ID
+.venv\Scripts\python.exe -m pipeline analyze --run latest
+
+# Score the CSV and any saved YouTube comments locally with no external calls
+.venv\Scripts\python.exe -m pipeline analyze --run latest --offline
+
+# Recompute scores, fetch YouTube again and request fresh Groq results
+.venv\Scripts\python.exe -m pipeline analyze --run latest --refresh
+```
+
+With MongoDB configured, normal `up` runs, including `--continuous`, update News drafts
+as results change. No separate analysis report is written to disk.
+Use `--no-analysis` to opt out or `--analyze` to override `"enabled": false`. The `demo` command
+does not contact YouTube or Groq.
+
+| Stage | Default timing | Setting |
+|---|---|---|
+| Merge scraper CSVs | Every 15 seconds when data changes | `policies.live_merge_seconds` |
+| Local sentiment | First completed merge, then every minute with new merges | `analysis.local_seconds` |
+| YouTube | First analysis of each topic, then every 15 minutes | `analysis.youtube_seconds` |
+| Groq labels | 100 pending comments per topic or every 5 minutes | `analysis.classification_comments`, `analysis.classification_seconds` |
+| Groq summary and narratives | Every 10 minutes when the summary input changes | `analysis.summary_seconds` |
+
+To override run timers, add the desired lines to `.env` next to `pipeline.json` and restart the run.
+Command-line options take priority over shell variables, then `.env`, then `pipeline.json`.
+Use whole numbers. Zero disables live merging or removes a pause or debounce delay.
+Other settings require at least 1. The last three examples override the global pause for each
+platform in continuous mode. Leave them unset to keep the platform's configured pause or fallback.
+
+```dotenv
+PIPELINE_LIVE_MERGE_SECONDS=15
+PIPELINE_MERGE_DEBOUNCE_SECONDS=10
+PIPELINE_VADER_SECONDS=60
+PIPELINE_YOUTUBE_SECONDS=900
+PIPELINE_GROQ_CLASSIFICATION_SECONDS=300
+PIPELINE_GROQ_CLASSIFICATION_COMMENTS=100
+PIPELINE_GROQ_SUMMARY_SECONDS=600
+PIPELINE_RELATED_CHECK_MINUTES=10
+PIPELINE_CONTINUOUS_PAUSE_SECONDS=300
+PIPELINE_X_PASS_PAUSE_MINUTES=30
+PIPELINE_INSTAGRAM_PASS_PAUSE_MINUTES=5
+PIPELINE_REDDIT_PASS_PAUSE_MINUTES=5
+```
+
+The worker runs one update at a time.
+Slow API calls can delay the next update. Between requests, cached labels and local scoring keep metrics
+current. When the sample changes, a local summary fills the gap until Groq updates the narratives.
+When collection finishes or stops, the worker processes pending comments and updates MongoDB using
+cached results. It does not start a separate comprehensive analysis. The standalone `analyze` command
+remains available for saved runs.
+
+**Online analysis sends excerpts of all eligible comments to Groq.** The client sends the topic,
+platform and up to 400 characters per comment in batches of 32, starting at three eligible comments.
+It omits author and URL columns and applies the pipeline's email and credential redaction to text.
+Free text and local quotes can still contain personal information. Keep the run folder private.
+For a new topic with N eligible comments, budget up to `ceil(N / 32)` classification calls and one
+summary call before retries. Use `--offline` to prevent all provider calls and ignore saved AI results.
+
+### Analysis fields
+
+MongoDB stores the News model fields under `pulseAnalysis`. Internal diagnostics such as
+classification counts, exclusions and sample size stay in memory.
+
+Each entry in `topics` describes one parent topic, including its keyword and related searches.
+
+- YouTube searches for relevant videos in India using the saved date window. The client skips live,
+  upcoming, long and unrelated videos and pages through public threads and replies. Untouched topics
+  without collected data are skipped.
+- `inputComments` counts unique nonblank reactions. Matching record IDs or text with equivalent case,
+  Unicode and whitespace count once per topic. `platformCounts` credits the first source, with scraper
+  rows considered before YouTube. `duplicatesRemoved` counts duplicates at the combination step.
+- `excluded` tracks spam and unrelated comments. Local rules remove obvious promotions, deleted
+  placeholders and link-only posts. Groq checks relevance and multilingual sentiment for each
+  remaining reaction. `totalComments` counts the retained reactions. Their `sentimentCounts` and
+  `platformSentiment` report exact counts and percentages. Each reaction has equal weight.
+- `groqClassified` counts validated labels including cached ones. A failed or malformed batch falls
+  back to local scoring. After two consecutive failures the remaining uncached rows use local scoring.
+  Local scoring uses Python VADER and limited Hindi, Hinglish and regional-language words with negation
+  handling on the first 4,000 characters. It can miss sarcasm, other dialects and off-topic comments.
+- `tone` follows the seven BNN tone rules. Local summaries and takeaways use overall percentages and
+  keywords. The six-emotion English lexicon counts each matched word once per comment. Local emotion
+  percentages round independently as in BNN and may sum to slightly more or less than 100.
+  Without matches, local emotion fields stay empty. An empty topic has no tone or summary.
+- A separate Groq request uses overall sentiment counts and a platform-balanced sample of up to 80
+  retained excerpts of 220 characters each. `sampleSize` refers only to this summary call.
+  `narratives`, `aspects` and Groq emotions describe this sample. Emotion quotes come from its numbered
+  excerpts. `summarySource` and `emotionSource` identify local fallback and Groq output. Check `warnings`
+  and stderr for missing credentials or service failures.
+
+### Reusing a run
+
+The YouTube snapshot stores text, video and comment IDs, parent IDs and timestamps. It is separate from
+the scraper CSVs. Matching windows and collection limits reuse a complete snapshot. Incomplete fetches
+are retried on the next online run. A failed refresh keeps the previous matching snapshot.
+`--offline` also reads a saved snapshot that matches the topic and window, including partial results.
+
+The run's SQLite cache reuses local scores by text, Groq labels by topic, platform, text, prompt and
+model configuration, and summaries by the submitted data and configuration. Failed calls are retried
+on subsequent runs. `--refresh` bypasses cached results. Combine it with `--offline` to recompute local
+scores using saved data. An unreadable input or failed merge returns a nonzero exit code.
+
+For key rotation use `GROQ_API_KEYS` (comma-separated) or `GROQ_API_KEY_1` through `GROQ_API_KEY_3`.
+`GROQ_MODELS` sets the ordered model list, defaulting to `openai/gpt-oss-120b,openai/gpt-oss-20b`.
+YouTube also accepts `GOOGLE_API_KEY` or the first entry in `GOOGLE_API_KEYS`. Per-topic limits
+are configurable with `BHB_YOUTUBE_MAX_VIDEOS` (25), `BHB_YOUTUBE_MAX_COMMENTS` (2,000),
+`BHB_YOUTUBE_MAX_COMMENTS_PER_VIDEO` (400), `BHB_YOUTUBE_MAX_DURATION_MIN` (90) and
+`BHB_YOUTUBE_MAX_REQUESTS` (100 HTTP requests, including searches and reply pages).
+
 ## Commands
 
 | Command | What it does |
@@ -135,6 +311,7 @@ never locks files mid-run.
 | `python -m pipeline demo [--calm]` | simulated collectors with injected faults |
 | `python -m pipeline status [--run id]` | state of a run, open incidents and their fixes (works when nothing is running) |
 | `python -m pipeline merge [--run id]` | rebuild the unified CSV of a run |
+| `python -m pipeline analyze [--run id] [--offline] [--refresh]` | analyze a saved run and update MongoDB, or preview offline |
 | `python -m pipeline diagnose [--file err.txt]` | explain a pasted error: cause, fix, action |
 | `python -m pipeline worker --platform P --server URL --token T` | run one platform's collector on another machine |
 | `python -m pipeline check` | preflight: config, collectors, sign-ins, Chrome, port, disk, internet, plaintext secrets |
@@ -182,10 +359,21 @@ asked about once and cached; `diagnosis.llm.max_calls_per_run` caps it (default 
 Unit tests (diagnosis rules, progress parsing, tracebacks, merge) and end-to-end tests with real worker
 processes: faults healing on their own, a worker killed mid-task, resume after the control plane stops.
 
+The analysis suite uses fake HTTP responses and real CSV merges. To measure statement and branch coverage
+of the analysis package alone, run these commands in PowerShell.
+
+```powershell
+.venv\Scripts\python.exe -m pip install coverage
+$env:COVERAGE_FILE = Join-Path $env:TEMP 'web-scrapper-analysis-coverage'
+.venv\Scripts\python.exe -m coverage run --branch --source=pipeline.analysis -m unittest discover -s tests -p "test_analysis*.py"
+.venv\Scripts\python.exe -m coverage report -m --fail-under=100
+```
+
 ## Project layout
 
 ```
 pipeline/             control plane, worker, runner, diagnosis, merger, HTTP server, dashboard
+pipeline/analysis/    YouTube, Groq, comment deduplication, local metrics and per-topic reports
 collectors/common/    what every collector shares: CSV files, resume state, logging, exit codes, progress, sign-ins
 collectors/x/         the X collector (python -m collectors.x)
 collectors/instagram/ the Instagram collector (python -m collectors.instagram)
@@ -195,7 +383,7 @@ agents/simulator/     simulated collectors + manifests for the demo and tests
 sdk/pipeline_sdk.py   one-file helper collectors use to report progress
 tests/                unit and end-to-end tests
 pipeline.json         topics, platforms, dates, policies     pipeline.demo.json   the demo
-topics.txt            the project's topic list (pipeline up --topics-file topics.txt)
+topics.txt            optional user-provided topic list (pipeline up --topics-file topics.txt)
 accounts.json, auth/  sign-in details and saved sessions (git-ignored; template: accounts.example.json)
 data/runs/            every pipeline run (git-ignored)     output/   collectors run by hand (git-ignored)
 ```

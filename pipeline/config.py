@@ -22,10 +22,16 @@ PIPELINE_DEFAULTS = {
     'data_dir': 'data',
     'server': {'host': '127.0.0.1', 'port': 8765, 'token': ''},
     'platforms': {},
+    'analysis': {'enabled': True, 'local_seconds': 60, 'youtube_seconds': 900,
+                 'classification_seconds': 300, 'classification_comments': 100, 'summary_seconds': 600},
     # The dates collected, for every platform (posts and comments): IST days, both ends inclusive. Without from/to,
     # the last `days` days (0: no date limit). --from / --to / --days on `pipeline up` override these.
     'window': {'from': '', 'to': '', 'days': 2},
     'policies': {
+        'max_runtime_minutes': 1440,
+        'max_comments': 0,
+        'max_relevant_comments': 0,
+        'no_new_comments_minutes': 0,
         'lease_seconds': 45,                 # a worker that stays silent this long is considered gone
         'worker_poll_seconds': 2,
         'circuit_breaker': {'failures': 3, 'cooldown_minutes': 10},
@@ -174,6 +180,43 @@ def window_params(window):
     return {'date_from': date_from, 'date_to': date_to, 'days': days or '2'}, resolved
 
 
+def _apply_run_timers(config, root):
+    env = {**load_dotenv(root / '.env'), **os.environ}
+    # Only expose known run settings. Never import unrelated environment data into run state.
+    timers = {
+        'MAX_RUNTIME_MINUTES': ('policies', 'max_runtime_minutes', 1),
+        'MAX_COMMENTS': ('policies', 'max_comments', 0),
+        'MAX_RELEVANT_COMMENTS': ('policies', 'max_relevant_comments', 0),
+        'NO_NEW_COMMENTS_MINUTES': ('policies', 'no_new_comments_minutes', 0),
+        'LIVE_MERGE_SECONDS': ('policies', 'live_merge_seconds', 0),
+        'MERGE_DEBOUNCE_SECONDS': ('policies', 'merge_debounce_seconds', 0),
+        'CONTINUOUS_PAUSE_SECONDS': ('policies', 'continuous_pause_seconds', 0),
+        'RELATED_CHECK_MINUTES': ('related_topics', 'check_every_minutes', 1),
+        'VADER_SECONDS': ('analysis', 'local_seconds', 1),
+        'YOUTUBE_SECONDS': ('analysis', 'youtube_seconds', 1),
+        'GROQ_CLASSIFICATION_SECONDS': ('analysis', 'classification_seconds', 1),
+        'GROQ_CLASSIFICATION_COMMENTS': ('analysis', 'classification_comments', 1),
+        'GROQ_SUMMARY_SECONDS': ('analysis', 'summary_seconds', 1),
+    }
+
+    def apply(target, name, key, minimum):
+        variable = 'PIPELINE_' + name
+        value = env.get(variable, '').strip()
+        if not value:
+            return
+        if not re.fullmatch(r'[0-9]{1,10}', value) or int(value) < minimum:
+            raise ConfigError(f'{variable} must be a whole number from {minimum} to 9999999999.')
+        target[key] = int(value)
+
+    for name, (section, key, minimum) in timers.items():
+        if isinstance(config[section], dict):
+            apply(config[section], name, key, minimum)
+    if isinstance(config['platforms'], dict):
+        for platform, settings in config['platforms'].items():
+            if isinstance(settings, dict):
+                apply(settings, platform.upper() + '_PASS_PAUSE_MINUTES', 'pass_pause_minutes', 0)
+
+
 def load_pipeline_config(path=None, overrides=None):
     path = Path(path or ROOT / 'pipeline.json')
     try:
@@ -183,9 +226,21 @@ def load_pipeline_config(path=None, overrides=None):
     except json.JSONDecodeError as error:
         raise ConfigError(f'{path} is not valid JSON: line {error.lineno}, column {error.colno}: {error.msg}') from None
     config = deep_merge(PIPELINE_DEFAULTS, raw)
+    _apply_run_timers(config, path.parent)
     config = deep_merge(config, overrides or {})
     config['_path'] = str(path)
     config['_root'] = str(path.parent.resolve())
+    for key in ('max_runtime_minutes', 'max_comments', 'max_relevant_comments', 'no_new_comments_minutes'):
+        minimum = 1 if key == 'max_runtime_minutes' else 0
+        limit = config['policies'][key]
+        if type(limit) is not int or limit < minimum:
+            raise ConfigError(f'policies.{key} must be a whole number of at least {minimum}.')
+    analysis = config['analysis']
+    if not isinstance(analysis, dict) or type(analysis.get('enabled')) is not bool:
+        raise ConfigError('analysis.enabled must be true or false.')
+    for name in PIPELINE_DEFAULTS['analysis']:
+        if name != 'enabled' and (type(analysis[name]) is not int or analysis[name] < 1):
+            raise ConfigError(f'analysis.{name} must be a positive integer.')
     topics = config.get('topics')
     if isinstance(topics, str):
         topics = [topics]

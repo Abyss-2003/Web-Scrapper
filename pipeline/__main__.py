@@ -5,6 +5,7 @@
   demo      simulated X / Instagram / Reddit collectors with injected faults, to watch self-healing live
   status    print the state of a run (works even if the control plane is down)
   merge     rebuild the unified CSV of a run
+  analyze   combine a run's comments with YouTube and write sentiment and Groq summaries
   diagnose  explain an error: paste it or pass --file (rules first, Claude if configured)
   check     preflight: config, collectors, Chrome, ports, disk, internet, secrets before a git push
 """
@@ -33,7 +34,7 @@ from pipeline.config import (ConfigError, environment, load_all_manifests, load_
                              load_topics_file, unique_topics, window_params)
 from pipeline.contract import TERMINAL_STATES  # noqa: E402
 from pipeline.sessions import all_statuses, expand_paths, session_status  # noqa: E402
-from pipeline.util import free_disk_gb, human_duration, iso_to_ts, read_json, tcp_probe  # noqa: E402
+from pipeline.util import free_disk_gb, human_duration, iso_to_ts, load_dotenv, read_json, tcp_probe  # noqa: E402
 
 
 def _console_utf8():
@@ -109,6 +110,10 @@ def cmd_up(args, config_file=None, extra_overrides=None):
         overrides.setdefault('platforms', {}).setdefault(platform, {}).setdefault('params', {})[key] = value
         explicit.setdefault(platform, {})[key] = value
     config = load_pipeline_config(_config_path(config_file or args.config), overrides)
+    if getattr(args, 'analyze', None) is not None:
+        config['analysis']['enabled'] = args.analyze
+    if args.command == 'demo':
+        config['analysis']['enabled'] = False
     unknown = sorted({item.partition('.')[0] for item in getattr(args, 'param', None) or []} - set(config['platforms']))
     if unknown:
         raise ConfigError(f'--param names platform(s) {unknown} that pipeline.json does not define.')
@@ -134,23 +139,35 @@ def cmd_up(args, config_file=None, extra_overrides=None):
         raise ConfigError('No topics: put them in pipeline.json ("topics"), pass --topics "first topic" "second", '
                           'or --topics-file topics.txt.')
     cp = ControlPlane(config, manifests, topics=topics, resume=args.resume, run_name=getattr(args, 'name', None))
+    analysis = None
+    if config['analysis']['enabled']:
+        from pipeline.analysis.incremental import IncrementalAnalysis
+        if cp.env.get('PIPELINE_MONGODB_URI', '').strip():
+            analysis = IncrementalAnalysis(cp, config['analysis'])
+        else:
+            print('Analysis disabled. Set PIPELINE_MONGODB_URI to save results.', file=sys.stderr)
     extra_hosts = [name.strip() for name in os.environ.get('PIPELINE_ALLOWED_HOSTS', '').split(',') if name.strip()]
     httpd = DashboardServer(cp, config['server']['host'], config['server']['port'],
                             allowed_hosts=[*(config['server'].get('allowed_hosts') or []), *extra_hosts])
     httpd.start()
     cp.start()
+    if analysis:
+        analysis.start()
     remote = [name for name, manifest in manifests.items() if manifest.get('mode') == 'remote']
     print('\n' + '=' * 78)
     print(f' Web Scraping Pipeline {__version__} · run {cp.run_id}')
     print(f' Dashboard : {httpd.url}')
     print(f' Data      : {cp.run_dir}')
+    if analysis:
+        print(' Incremental analysis writes directly to MongoDB.')
     print(f' Platforms : {", ".join(m["display_name"] + (" (remote)" if m.get("mode") == "remote" else "") for m in manifests.values())}')
     live = config['policies'].get('live_merge_seconds') or 0
     print(f' Unified   : {cp.run_dir / "unified" / "comments_all.csv"}'
           + (f' (updated every {live:g} s while collecting)' if live else ''))
+    print(f' Collection limit: {cp.policies.get("max_runtime_minutes", 1440)} minutes from run creation.')
     if cp.policies.get('continuous'):
-        print(' Mode      : continuous, no limits. Each topic is collected again and again for new posts and comments '
-              f'(rest {human_duration(cp.policies.get("continuous_pause_seconds", 300))} between passes) until you '
+        print(' Mode      : continuous. Each topic is collected again and again for new posts and comments '
+              f'(rest {human_duration(cp.policies.get("continuous_pause_seconds", 300))} between passes) until a run limit is reached or you '
               'click "Stop & save" on the dashboard or press Ctrl+C. Either way the collectors save and a final '
               'merge runs.')
     print(f' Dates     : {resolved.label} (posts and comments; --from/--to/--days change it)'
@@ -189,8 +206,12 @@ def cmd_up(args, config_file=None, extra_overrides=None):
     except KeyboardInterrupt:
         print('\nCtrl+C received: stopping collectors cleanly (up to ~30 s)...', flush=True)
     finally:
+        if analysis:
+            analysis.stop()
         cp.shutdown()
         httpd.stop()
+    if analysis:
+        return analysis.finish()
     return 0
 
 
@@ -235,7 +256,7 @@ def cmd_worker(args):
 def _load_run(args):
     from pipeline.controlplane import find_run
     config = load_pipeline_config(_config_path(args.config))
-    data_dir = Path(config['data_dir'])
+    data_dir = Path(os.environ.get('PIPELINE_DATA_DIR') or config['data_dir'])
     data_dir = data_dir if data_dir.is_absolute() else Path(config['_root']) / data_dir
     run_dir = find_run(data_dir, args.run)
     return config, run_dir, read_json(run_dir / 'state.json')
@@ -287,6 +308,36 @@ def cmd_merge(args):
     for warning in summary['warnings']:
         print(f'  warning: {warning}')
     return 0
+
+
+def _analyze(run_dir, state, env, offline=False, refresh=False):
+    from pipeline.analysis.pipeline import analyze_run
+    print(f'Analyzing comments for run {state["run_id"]}...', flush=True)
+    from pipeline.analysis.mongo import NewsWriter
+    writer = NewsWriter(env)
+    if not offline and not writer.uri:
+        raise ConfigError('Set PIPELINE_MONGODB_URI or use --offline for a console preview.')
+    report = analyze_run(run_dir, state, env, offline=offline, refresh=refresh)
+    for item in report['topics']:
+        print(f'{item["topic"]}: {item["totalComments"]:,} unique comments ({item["source"]})')
+        for warning in item['warnings']:
+            print(f'  warning: {warning}', file=sys.stderr)
+    if offline:
+        print('Offline preview only. MongoDB unchanged.')
+        return 0
+    try:
+        if not writer.sync(report):
+            return 1
+        print('MongoDB sync complete.')
+        return 0
+    finally:
+        writer.close()
+
+
+def cmd_analyze(args):
+    config, run_dir, state = _load_run(args)
+    env = {} if args.offline else {**load_dotenv(Path(config['_root']) / '.env'), **os.environ}
+    return _analyze(run_dir, state, env, args.offline, args.refresh)
 
 
 # ---------------------------------------------------------------- diagnose
@@ -555,8 +606,11 @@ def build_parser():
     up.add_argument('--port', type=int)
     up.add_argument('--no-browser', action='store_true', help='do not open the dashboard automatically')
     up.add_argument('--exit-when-done', action='store_true', help='stop once every task has finished')
+    mode = up.add_mutually_exclusive_group()
+    mode.add_argument('--analyze', action='store_true', default=None, help='enable incremental comment analysis')
+    mode.add_argument('--no-analysis', dest='analyze', action='store_false', help='collect and merge only')
     up.add_argument('--continuous', action='store_true',
-                    help='no limits: keep collecting every topic (pass after pass) until you click Stop & save or press '
+                    help='repeat passes until a run limit, Stop & save or '
                          'Ctrl+C; the unified CSV is updated live')
     up.add_argument('--no-related', action='store_true',
                     help='do not add related topics found in the collected data (pipeline.json "related_topics")')
@@ -584,10 +638,14 @@ def build_parser():
     demo.add_argument('--continuous', action='store_true', help='simulate a continuous run (stop it from the dashboard)')
     demo.add_argument('--pass-pause', type=float, metavar='SECONDS')
 
-    for name, text in (('status', 'print the state of a run'), ('merge', 'rebuild the unified CSV of a run')):
+    for name, text in (('status', 'print the state of a run'), ('merge', 'rebuild the unified CSV of a run'),
+                       ('analyze', 'analyze merged comments and YouTube reactions')):
         command = sub.add_parser(name, help=text)
         command.add_argument('--run', default='latest')
         command.add_argument('--config', default='pipeline.json')
+        if name == 'analyze':
+            command.add_argument('--offline', action='store_true', help='analyze local data including saved YouTube reactions')
+            command.add_argument('--refresh', action='store_true', help='recompute analysis and refresh YouTube when online')
 
     diagnose = sub.add_parser('diagnose', help='explain an error (paste it, or --file)')
     diagnose.add_argument('--file')
@@ -609,7 +667,7 @@ def main(argv=None):
     _console_utf8()
     args = build_parser().parse_args(argv)
     handlers = {'up': cmd_up, 'worker': cmd_worker, 'demo': cmd_demo, 'status': cmd_status, 'merge': cmd_merge,
-                'diagnose': cmd_diagnose, 'check': cmd_check, 'sessions': cmd_sessions}
+                'diagnose': cmd_diagnose, 'check': cmd_check, 'sessions': cmd_sessions, 'analyze': cmd_analyze}
     try:
         return handlers[args.command](args)
     except (ConfigError, ValueError, OSError) as error:
