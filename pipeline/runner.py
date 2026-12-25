@@ -175,6 +175,8 @@ class AgentRun:
             contract.ENV_STOP_FILE: str(self.stop_file), contract.ENV_PARAMS: json.dumps(self.task.get('params') or {}),
             'PYTHONUNBUFFERED': '1', 'PYTHONIOENCODING': 'utf-8', 'PYTHONUTF8': '1',
         })
+        env.pop('SCRAPER_API_TOKEN', None)
+        env.pop('PIPELINE_MONGODB_URI', None)
         env.pop('PIPELINE_TOKEN', None)  # the worker's credential is not the collector's business
         return env
 

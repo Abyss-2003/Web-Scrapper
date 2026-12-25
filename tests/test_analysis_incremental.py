@@ -55,8 +55,10 @@ class Live(unittest.TestCase):
         self.worker.tick()
         self.assertFalse(self.path.exists())
         self.merge(3)
-        self.request.side_effect = [response(search()), classification('positive', 'negative', 'spam', 'positive'),
-                                    response(completion()), response(search())]
+        def full_pass():
+            return [classification('positive', 'negative', 'spam', 'positive'), response(completion())]
+        self.request.side_effect = [response(search()), *full_pass(), *full_pass(), response(search()),
+                                    *full_pass(), *full_pass()]
         self.assertEqual(self.tick(1)['localClassified'], 3)
         self.merge(4)
         self.assertEqual(self.tick(59)['totalComments'], 3)
@@ -66,18 +68,83 @@ class Live(unittest.TestCase):
         self.assertEqual(item['totalComments'], 3)
         self.assertEqual(item['groqClassified'], 4)
         self.cp.record_analysis_counts.assert_called_with(0, 3)
-        self.assertEqual(item['summarySource'], 'local')
+        self.assertEqual(item['summarySource'], 'groq')
         self.assertEqual(self.tick(600)['aiSummary'], 'ok')
         saved = self.sync.call_count
         self.tick(901)
-        self.tick(1200)
-        self.assertEqual(self.request.call_count, 4)
+        self.tick(1201)
+        self.assertEqual(self.request.call_count, 10)
         self.assertEqual(self.sync.call_count, saved)
+
+    def test_remote_previews_continue_during_blocked_groq_and_never_regress(self):
+        self.merge(64)
+        reports = []
+        updated = threading.Event()
+
+        def save(report):
+            progress = report['topics'][0]['progress']
+            reports.append(progress)
+            if progress['fetched'] == 70:
+                updated.set()
+            return True
+
+        writer = SimpleNamespace(live_progress=True, uri='remote', pending=None, sync=save,
+                                 cancelled=threading.Event())
+        settings = dict(PIPELINE_DEFAULTS['analysis'], local_seconds=0.05, classification_comments=32)
+        worker = IncrementalAnalysis(self.cp, settings, writer=writer, youtube=False)
+
+        def classify_batch(prompt, data):
+            if data['comments'][0]['text'] == 'comment 32':
+                self.assertEqual(reports[-1]['classified'], 32)
+                with self.cp.lock:
+                    self.merge(70)
+                self.assertTrue(updated.wait(5), 'local update stalled behind Groq')
+            return {'labels': [{'id': entry['id'], 'label': 'unrelated' if entry['id'] == 1
+                                else 'neutral'} for entry in data['comments']]}, 'test'
+
+        worker.groq.complete_json = Mock(side_effect=classify_batch)
+        worker.tick()
+        self.assertEqual(worker.groq.complete_json.call_count, 2)
+        self.assertEqual(reports[0]['pending'], 64)
+        self.assertEqual(reports[-1], dict(fetched=70, unique=70, classified=64, excluded=2, pending=6))
+        self.assertEqual([r['fetched'] for r in reports], sorted(r['fetched'] for r in reports))
+
+    def test_each_groq_deadline_revisits_all_rows_including_previous_exclusions(self):
+        self.merge(97)
+        self.worker._youtube = None
+        self.worker._next.update(classification=20, summary=25)
+        labels, summaries = [], []
+
+        def answer(prompt, data):
+            texts = [r['text'] for r in data['comments']]
+            if 'sentimentCounts' in data:
+                summaries.append(texts)
+                return {'summary': 'Complete'}, 'model'
+            labels.extend(texts)
+            return {'labels': [dict(id=r['id'], label='unrelated' if not summaries and
+                                    r['text'] == 'comment 0' else 'neutral') for r in data['comments']]}, 'model'
+
+        self.worker.groq.complete_json = Mock(side_effect=answer)
+        self.assertEqual(self.tick(20)['totalComments'], 96)
+        self.assertEqual(self.tick(25)['totalComments'], 97)
+        expected = [f'comment {i}' for i in range(97)]
+        self.assertEqual(labels, expected * 2)
+        self.assertEqual(summaries, [expected[1:], expected])
+
+    def test_fetched_includes_empty_and_repeated_rows(self):
+        self.merge(2)
+        with self.csv.open('a', encoding='utf-8') as handle:
+            handle.write('x,Exam,\nx,Exam,comment 0\n')
+        self.request.side_effect = [response(search())]
+        self.assertEqual(self.tick(1)['progress'],
+                         dict(fetched=4, unique=2, classified=0, excluded=0, pending=2))
 
     def test_row_trigger_and_completed_dashboard_without_exit(self):
         self.merge(1)
         self.request.side_effect = [response(search()), *[classification(*(['positive']*32)) for _ in range(3)],
-                                    classification(*(['negative']*5)), classification('positive'), response(completion())]
+                                    classification(*(['negative']*5)),
+                                    *[classification(*(['neutral']*32)) for _ in range(3)],
+                                    classification(*(['positive']*6)), response(completion())]
         self.tick(1)
         self.merge(101)
         self.assertEqual(self.tick(2)['groqClassified'], 101)
@@ -88,10 +155,11 @@ class Live(unittest.TestCase):
         self.cp._merge_requested_at = None
         self.assertEqual(self.tick(4)['groqClassified'], 102)
         self.assertEqual(self.tick(1800)['aiSummary'], 'ok')
-        self.assertEqual(self.request.call_count, 7)
+        self.assertEqual(self.request.call_count, 10)
 
     def test_new_topic_gets_its_own_first_poll_and_cadence(self):
         self.merge(1)
+        self.worker._next.update(classification=2000, summary=2000)
         self.request.side_effect = [response(search()), response(search()), response(search()), response(search())]
         self.tick(1)
         self.state['topics'].append('Next')
@@ -172,7 +240,7 @@ class Live(unittest.TestCase):
             collection.update_one.assert_called_once()
             self.assertIsNone(self.worker.news.pending)
 
-    def test_growing_window_reuses_youtube_and_final_flush_handles_only_pending(self):
+    def test_growing_window_reuses_youtube_and_final_flush_covers_all(self):
         self.merge(1)
         self.request.side_effect = [response(search('a')), response({'items': [video('a')]}),
                                     response({'items': [thread('great')]}),
@@ -199,9 +267,11 @@ class Live(unittest.TestCase):
         self.worker.start()
         self.worker.stop()
         self.merge(1)
-        self.request.side_effect = [response(search())]
+        self.worker.groq.sleep = Mock()
+        self.request.side_effect = [response(search()), classification('positive'), response(completion())]
         self.assertEqual(self.worker.finish(), 0)
         self.assertEqual(self.sync.call_args.args[0]['topics'][0]['totalComments'], 1)
+        self.assertEqual(self.sync.call_args.args[0]['topics'][0]['sampleSize'], 1)
 
     def test_worker_retries_errors_with_backoff(self):
         self.worker._stop = Mock()

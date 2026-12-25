@@ -86,7 +86,9 @@ class Hybrid(unittest.TestCase):
         self.client.complete_json.side_effect = responses * 2
         item = self.analyze()
         self.assertEqual(item['groqClassified'], 97)
-        self.assertEqual(item['sampleSize'], 80)
+        self.assertEqual(item['sampleSize'], 97)
+        self.assertEqual({r['text'] for r in self.client.complete_json.call_args.args[1]['comments']},
+                         {f'great result {i}' for i in range(97)})
         self.assertEqual(item['classificationModels'], {'model': 97})
         self.assertEqual(item['sentimentCounts'], dict(positive=32, negative=33, neutral=32))
         self.assertEqual(item['platformSentiment']['reddit']['negativePct'], 100)

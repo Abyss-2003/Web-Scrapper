@@ -59,17 +59,22 @@ def _labels(data, size):
     return [labels[i] for i in range(1, size + 1)]
 
 
-def _classify_batches(rows, topic, client, cache, warnings, minimum):
-    predictions, missing = {}, []
+def _classify_batches(rows, topic, client, cache, warnings, minimum, on_batch, live):
+    predictions, missing, all_rows = {}, [], []
     config = fingerprint('labels-v1', PROMPT, topic, client.models)
     for platform, text in rows:
         key = fingerprint(config, platform, text)
+        all_rows.append((key, platform, text))
         cached = cache.get(key)
         if cached:
             predictions[text] = cached
         else:
             missing.append((key, platform, text))
-    if len(missing) < minimum:
+    # Live deadlines refresh even an unchanged corpus. A count trigger uses
+    # new rows to decide when to run, then revisits every eligible row.
+    if live and len(missing) >= minimum:
+        missing = all_rows
+    elif len(missing) < minimum:
         return predictions
     failures = 0
     for start in range(0, len(missing), BATCH_SIZE):
@@ -84,7 +89,7 @@ def _classify_batches(rows, topic, client, cache, warnings, minimum):
             warnings.append(str(error))
             failures += 1
             if failures >= 2:
-                warnings.append('Repeated Groq failures. Remaining classifications use local scoring.')
+                warnings.append('Repeated Groq failures. Using prior labels or local scoring.')
                 break
             continue
         failures = 0
@@ -92,16 +97,18 @@ def _classify_batches(rows, topic, client, cache, warnings, minimum):
             predictions[text] = [label, model]
             cache.put(key, predictions[text])
         cache.save()
+        if on_batch:
+            on_batch()
     return predictions
 
 
-def classify(corpus, topic, scorer, client, cache, warnings, minimum=1):
+def classify(corpus, topic, scorer, client, cache, warnings, minimum=1, on_batch=None, *, live=False):
     rows = [(platform, text) for platform, texts in corpus.by_platform.items() for text in texts
             if not PROMOTION.search(text) and not all(part.lower().startswith(('http://', 'https://'))
                                                        for part in text.split())]
     predictions = {}
-    if client and len(rows) >= 3:
-        predictions = _classify_batches(rows, topic, client, cache, warnings, minimum)
+    if client and rows and (live or len(rows) >= 3):
+        predictions = _classify_batches(rows, topic, client, cache, warnings, minimum, on_batch, live)
     excluded = Counter(spam=len(corpus) - len(rows), unrelated=0)
     kept, scores = Corpus(), {}
     for platform, text in rows:
@@ -127,4 +134,7 @@ def classify(corpus, topic, scorer, client, cache, warnings, minimum=1):
     stats = {'inputComments': len(corpus), 'excluded': dict(excluded), 'duplicatesRemoved': corpus.duplicates,
              'groqClassified': len(predictions), 'localClassified': len(rows) - len(predictions),
              'classificationModels': dict(Counter(model for _, model in predictions.values()))}
+    stats['progress'] = dict(fetched=corpus.fetched, unique=len(corpus),
+                             classified=len(predictions), excluded=sum(excluded.values()),
+                             pending=stats['localClassified'])
     return kept, scores, stats

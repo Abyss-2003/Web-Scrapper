@@ -123,6 +123,28 @@ class Pulse(unittest.TestCase):
             self.assertEqual(result['aspects'], [])
         self.client.complete_json.assert_not_called()
 
+    def test_large_summary_covers_every_row_and_preserves_real_quotes(self):
+        rows = [{'id': i, 'text': str(i) + 'x' * 205, 'platform': 'reddit'} for i in range(1, 501)]
+        seen, totals = [], []
+        counts = {'positive': 400, 'negative': 100, 'neutral': 0}
+
+        def answer(prompt, data):
+            if 'groups' in data:
+                totals.append(sum(group['count'] for group in data['groups']))
+                return {'summary': 'Combined', 'emotionCommentIds': {'anger': 1}}, 'model'
+            seen.extend(r['text'] for r in data['comments'])
+            return {'summary': 'Group', 'emotionCommentIds': {'joy': 1}}, 'model'
+
+        self.client.complete_json.side_effect = answer
+        result = summarize(self.client, 'Exam', rows, counts=counts)
+        self.assertEqual(seen, [r['text'] for r in rows])
+        self.assertGreater(len(totals), 1)
+        self.assertEqual(totals[-1], len(rows))
+        self.assertEqual(self.client.complete_json.call_args.args[1]['sentimentCounts'], counts)
+        self.assertEqual(result['aiSummary'], 'Combined')
+        self.assertIn(result['emotionComments']['joy'], seen)
+        self.assertNotIn('anger', result['emotionComments'])
+
     def test_only_in_range_integer_ids_can_supply_emotion_quotes(self):
         result = self.summarize(emotionCommentIds={'joy': 1, 'trust': 2, 'fear': True, 'anger': 0, 'sadness': '3',
                                                    'surprise': 4, 'other': 3},

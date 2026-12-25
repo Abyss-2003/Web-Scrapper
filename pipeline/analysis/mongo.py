@@ -7,8 +7,9 @@ import sys
 CATEGORY = 'Bolta Hai Bharat'
 PULSE_FIELDS = (
     'positivePct', 'negativePct', 'neutralPct', 'totalComments', 'topEmotion',
-    'platformCounts', 'emotionBreakdown', 'keywords', 'topPositive', 'topNegative',
+    'platformCounts', 'progress', 'emotionBreakdown', 'keywords', 'topPositive', 'topNegative',
     'aiSummary', 'narratives', 'emotionComments', 'aspects', 'keyTakeaway', 'source',
+    'summarySource', 'emotionSource',
 )
 
 

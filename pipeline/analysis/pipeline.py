@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+from types import SimpleNamespace
 
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
@@ -55,13 +56,14 @@ def _window(task, state, merged_at):
 
 def analyze_topic(topic, corpus, scorer, groq, cache, warnings, *, cycle=None):
     minimum = cycle.minimum if cycle else 1
-    kept, scores, stats = classify(corpus, topic, scorer, groq, cache, warnings, minimum)
+    kept, scores, stats = classify(corpus, topic, scorer, groq, cache, warnings, minimum,
+                                   getattr(cycle, 'on_batch', None), live=cycle is not None)
     metrics = kept.metrics(scorer, scores)
     local = generate_pulse_insights(metrics, topic, (t for group in kept.by_platform.values() for t in group))
-    sample = kept.sample() if groq is not None and len(kept) >= 3 else []
+    sample = kept.sample(len(kept)) if groq is not None else []
     try:
         pulse = summarize(groq, topic, sample, counts=metrics['sentimentCounts'], cache=cache,
-                          allow_request=cycle is None or cycle.summary)
+                          allow_request=cycle is None or cycle.summary, live=cycle is not None)
     except GroqError as error:
         warnings.append(str(error))
         pulse = summarize(None, topic, [])
@@ -77,6 +79,26 @@ def analyze_topic(topic, corpus, scorer, groq, cache, warnings, *, cycle=None):
         'sampleSize': len(sample) if pulse['model'] else 0, 'warnings': list(dict.fromkeys(warnings)),
         **metrics, **stats, **pulse,
     }
+
+
+def preview_run(run_dir, state, groq, snapshots):
+    """Score the latest complete merge using only committed labels and saved YouTube rows."""
+    path, merged_at = _snapshot(Path(run_dir) / 'unified', state, live=True)
+    parents = state.get('topic_parents') or {}
+    topics = [t for t in state['topics'] if t not in parents]
+    corpora = read_comments(path, state['run_id'], topics, parents)
+    scorer = SentimentIntensityAnalyzer()
+    # Reuse the same cache keys as full analysis without issuing provider requests.
+    local = SimpleNamespace(minimum=float('inf'), summary=False)
+    results = []
+    with open_cache(Path(run_dir), False) as cache:
+        for topic, corpus in corpora.items():
+            if topic in snapshots:
+                for record in snapshots[topic][1]:
+                    corpus.add('youtube', record['text'])
+            if corpus:
+                results.append(analyze_topic(topic, corpus, scorer, groq, cache, [], cycle=local))
+    return {'runId': state['run_id'], 'mergedAt': merged_at, 'topics': results}
 
 
 def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None):
@@ -100,7 +122,7 @@ def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None
     with open_cache(Path(run_dir), refresh) as cache:
         # A large first merge can take many minutes to classify. Publish local
         # scores before any network calls, without replacing a resumed report.
-        if (cycle and cycle.news.uri and cycle._previous is None
+        if (cycle and cycle.news.uri and not cycle.on_batch and cycle._previous is None
                 and any(len(c) >= cycle.minimum for c in corpora.values())
                 and not getattr(cycle.cp, 'resumed', False)):
             preview = []
@@ -129,6 +151,4 @@ def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None
     if not results and cycle is None:
         raise ValueError('No collected topics to analyze. Run collection and merge first.')
     report = {'runId': state['run_id'], 'mergedAt': merged_at, 'topics': results}
-    if cycle:
-        cycle.publish(report)
     return report

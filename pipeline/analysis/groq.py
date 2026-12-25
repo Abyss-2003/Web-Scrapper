@@ -65,6 +65,9 @@ class GroqClient:
         for attempt in range(len(models) * max(2, len(self.keys))):
             if not models:
                 break
+            cancelled = getattr(self, 'cancelled', None)
+            if cancelled is not None and cancelled.is_set():
+                raise GroqError('Job stopped')
             model = models.pop(0)
             payload = {'model': model, 'messages': messages, 'temperature': 0.2,
                        'response_format': {'type': 'json_object'}, 'max_completion_tokens': 3000}
@@ -72,7 +75,10 @@ class GroqClient:
                 payload.update(reasoning_effort='low', include_reasoning=False)
             wait = self._next_call - self.clock()
             if wait > 0:
-                self.sleep(wait)
+                if cancelled is None:
+                    self.sleep(wait)
+                elif cancelled.wait(wait):
+                    raise GroqError('Job stopped')
             self._next_call = self.clock() + 1
             try:
                 response = self.request('POST', URL, json=payload,

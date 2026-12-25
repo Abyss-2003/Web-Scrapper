@@ -70,7 +70,7 @@ def apply_continuous_params(manifests, explicit=None):
     return manifests
 
 
-def cmd_up(args, config_file=None, extra_overrides=None):
+def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
     from pipeline.controlplane import ControlPlane
     from pipeline.server import DashboardServer
     overrides = dict(extra_overrides or {})
@@ -110,6 +110,9 @@ def cmd_up(args, config_file=None, extra_overrides=None):
         overrides.setdefault('platforms', {}).setdefault(platform, {}).setdefault('params', {})[key] = value
         explicit.setdefault(platform, {})[key] = value
     config = load_pipeline_config(_config_path(config_file or args.config), overrides)
+    if agent:
+        config['policies']['max_runtime_minutes'] = min(
+            config['policies']['max_runtime_minutes'], agent.job['maxRuntimeMinutes'])
     if getattr(args, 'analyze', None) is not None:
         config['analysis']['enabled'] = args.analyze
     if args.command == 'demo':
@@ -142,7 +145,10 @@ def cmd_up(args, config_file=None, extra_overrides=None):
     analysis = None
     if config['analysis']['enabled']:
         from pipeline.analysis.incremental import IncrementalAnalysis
-        if cp.env.get('PIPELINE_MONGODB_URI', '').strip():
+        if agent:
+            analysis = IncrementalAnalysis(cp, config['analysis'], writer=agent.attach(cp),
+                                           youtube='youtube' in agent.job['platforms'])
+        elif cp.env.get('PIPELINE_MONGODB_URI', '').strip():
             analysis = IncrementalAnalysis(cp, config['analysis'])
         else:
             print('Analysis disabled. Set PIPELINE_MONGODB_URI to save results.', file=sys.stderr)
@@ -159,7 +165,8 @@ def cmd_up(args, config_file=None, extra_overrides=None):
     print(f' Dashboard : {httpd.url}')
     print(f' Data      : {cp.run_dir}')
     if analysis:
-        print(' Incremental analysis writes directly to MongoDB.')
+        print(' Incremental analysis sends results to the backend.' if agent else
+              ' Incremental analysis writes directly to MongoDB.')
     print(f' Platforms : {", ".join(m["display_name"] + (" (remote)" if m.get("mode") == "remote" else "") for m in manifests.values())}')
     live = config['policies'].get('live_merge_seconds') or 0
     print(f' Unified   : {cp.run_dir / "unified" / "comments_all.csv"}'
@@ -187,30 +194,41 @@ def cmd_up(args, config_file=None, extra_overrides=None):
         if host in ('127.0.0.1', 'localhost'):
             print('   NOTE: server.host is 127.0.0.1, so other machines cannot connect. Set it to 0.0.0.0 (trusted LAN) '
                   'or your Tailscale IP in pipeline.json.')
-    print(' Stop with Ctrl+C, or close the dashboard tab (collected data is kept; resume with --resume).')
+    if agent:
+        print(' Stop the agent with Ctrl+C. Closing the dashboard does not stop remote jobs.')
+    else:
+        print(' Stop with Ctrl+C, or close the dashboard tab (collected data is kept; resume with --resume).')
     print('=' * 78 + '\n', flush=True)
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(httpd.url)).start()
     def _on_sigterm(signum, frame):   # Cloud Run, Docker and systemd stop a program with SIGTERM
+        if agent:
+            agent.quit = True
         cp.exit_reason = 'Stop signal (SIGTERM) received'
         cp.exit_requested.set()
     try:
-        signal.signal(signal.SIGTERM, _on_sigterm)
+        previous_signal = signal.signal(signal.SIGTERM, _on_sigterm)
     except (ValueError, OSError):
-        pass
+        previous_signal = None
     try:
         while not cp.stopping.wait(0.5):
             if cp.exit_requested.is_set():
                 print(f'\n{cp.exit_reason or "Exit requested"}: stopping collectors cleanly (up to ~30 s)...', flush=True)
                 break
     except KeyboardInterrupt:
+        if agent:
+            agent.quit = True
         print('\nCtrl+C received: stopping collectors cleanly (up to ~30 s)...', flush=True)
     finally:
         if analysis:
             analysis.stop()
         cp.shutdown()
         httpd.stop()
+        if agent and previous_signal is not None:
+            signal.signal(signal.SIGTERM, previous_signal)
     if analysis:
+        if agent and not agent.cancelled.is_set():
+            print('Collection ended. Finishing analysis and backend sync. Keep the agent running.', flush=True)
         return analysis.finish()
     return 0
 

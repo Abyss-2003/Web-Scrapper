@@ -128,6 +128,51 @@ selected (or the run folder before the first merge); each topic in the task tabl
 browser. Tip: set `"data_dir"` in `pipeline.json` to a folder outside OneDrive (e.g. `C:/pipeline-data`) so syncing
 never locks files mid-run.
 
+## Remote jobs from BNN
+
+Use this mode when the BNN server owns MongoDB and this computer runs the browsers.
+The existing local command remains available. Start only one agent per workspace.
+The agent runs one job at a time, including that job's keyword searches and final analysis.
+
+1. On the BNN server, set `SCRAPER_QUEUE_ENABLED=true` and configure a private
+   worker token of at least 32 characters. See the BNN scraper queue section in the server's API_REFERENCE.md.
+2. In this project's .env set BACKEND_API_URL to the server origin (for example
+   https://api.example.com), SCRAPER_API_TOKEN to the same secret and SCRAPER_MACHINE_ID
+   to a stable unique name such as desktop-01. Keep provider keys and browser sessions here.
+   HTTP is accepted only on loopback. Leave the local MongoDB URI blank for agent-only use.
+3. Run **.\run_agent.cmd** or **.venv\Scripts\python.exe -m pipeline.remote.agent**.
+   Keep the process running while accepting jobs. The agent opens no browser dashboard tab.
+   The job dashboard remains on loopback. Leave its port free.
+4. Use the BNN admin or scheduled Bolta Hai Bharat trigger or POST /api/scraper/jobs on
+   the server. Check job history with an admin JWT at GET /api/scraper/jobs.
+
+The agent polls every 15 seconds. Heartbeats renew a two-minute lease every 30 seconds.
+Set SCRAPER_POLL_SECONDS, SCRAPER_HEARTBEAT_SECONDS and SCRAPER_SYNC_RETRY_SECONDS to tune
+polling and retries. Heartbeat and retry intervals must be between 1 and 45 seconds.
+The tighter of the job and local runtime limits applies. Platform hours, including X's
+overnight pause, still apply. Jobs run one pass and exit when finished.
+
+Collection can finish before analysis. Keep the agent running until it prints the job's
+terminal result. During slow provider calls, the agent checks for new completed merges
+every `analysis.local_seconds` (60 by default). It also queues a fresh preview after
+each successful Groq classification batch. The outbox coalesces pending updates.
+Look for `Backend acknowledged` to confirm delivery.
+
+In MongoDB, `pulseAnalysis.progress` shows `fetched` (including YouTube), `unique`
+after dropping blank text and duplicates, `classified` by Groq, `excluded` by local filters or Groq, and
+`pending` scored locally without a Groq label. Pending rows contribute to
+`pulseAnalysis.totalComments` until excluded. They may remain if Groq is unavailable.
+The retained total equals unique minus excluded and can decrease as classification proceeds.
+
+The SQLite outbox under data/agent keeps the current lease, local run ID, latest unsent
+analysis and pending completion across restarts. Protect this folder. A restart resumes
+an unexpired assignment. A revoked or expired assignment is discarded and cannot update
+the new owner's article. A reassigned job starts a new local run. Local CSVs and caches stay
+on this machine. Only the selected analysis fields and sample quotes are sent to BNN.
+For a local integration test with MongoDB running, set BNN_TEST_SERVER to the BNN server
+directory and run **.venv\Scripts\python.exe -m unittest tests.test_remote_agent**.
+This starts a test-only HTTP listener and simulator and removes its random test database.
+
 ## Automatic stopping
 
 Every run, including continuous runs, stops collection after 24 hours by default.
@@ -213,8 +258,8 @@ does not contact YouTube or Groq.
 | Merge scraper CSVs | Every 15 seconds when data changes | `policies.live_merge_seconds` |
 | Local sentiment | First completed merge, then every minute with new merges | `analysis.local_seconds` |
 | YouTube | First analysis of each topic, then every 15 minutes | `analysis.youtube_seconds` |
-| Groq labels | 100 pending comments per topic or every 5 minutes | `analysis.classification_comments`, `analysis.classification_seconds` |
-| Groq summary and narratives | Every 10 minutes when the summary input changes | `analysis.summary_seconds` |
+| Groq classification and summary | Every 5 minutes, with an extra classification pass at 100 pending comments per topic | `analysis.classification_comments`, `analysis.classification_seconds` |
+| Additional full Groq pass | Every 10 minutes, combined with classification if both are due | `analysis.summary_seconds` |
 
 To override run timers, add the desired lines to `.env` next to `pipeline.json` and restart the run.
 Command-line options take priority over shell variables, then `.env`, then `pipeline.json`.
@@ -237,24 +282,22 @@ PIPELINE_INSTAGRAM_PASS_PAUSE_MINUTES=5
 PIPELINE_REDDIT_PASS_PAUSE_MINUTES=5
 ```
 
-The worker runs one update at a time.
-Slow API calls can delay the next update. Between requests, cached labels and local scoring keep metrics
-current. When the sample changes, a local summary fills the gap until Groq updates the narratives.
-When collection finishes or stops, the worker processes pending comments and updates MongoDB using
-cached results. It does not start a separate comprehensive analysis. The standalone `analyze` command
-remains available for saved runs.
+Each Groq deadline and the final analysis pass reclassify every eligible comment, including
+previously excluded ones, then summarize all retained comments. An unchanged input still gets
+a fresh pass. A count-triggered classification also revisits the whole topic. Passes run serially,
+so slow requests can delay later updates. Local previews reuse committed labels between passes.
+Standalone `analyze` reuses cached results unless you request a refresh.
 
 **Online analysis sends excerpts of all eligible comments to Groq.** The client sends the topic,
-platform and up to 400 characters per comment in batches of 32, starting at three eligible comments.
+platform and up to 400 characters per comment in batches of 32. Live passes include small topics.
 It omits author and URL columns and applies the pipeline's email and credential redaction to text.
 Free text and local quotes can still contain personal information. Keep the run folder private.
-For a new topic with N eligible comments, budget up to `ceil(N / 32)` classification calls and one
-summary call before retries. Use `--offline` to prevent all provider calls and ignore saved AI results.
+For N eligible comments, budget `ceil(N / 32)` classification calls per full pass, plus one or
+more summary calls before retries. Use `--offline` to prevent all provider calls and ignore saved AI results.
 
 ### Analysis fields
 
-MongoDB stores the News model fields under `pulseAnalysis`. Internal diagnostics such as
-classification counts, exclusions and sample size stay in memory.
+MongoDB stores the News model fields under `pulseAnalysis`, including the progress counters.
 
 Each entry in `topics` describes one parent topic, including its keyword and related searches.
 
@@ -276,10 +319,10 @@ Each entry in `topics` describes one parent topic, including its keyword and rel
   keywords. The six-emotion English lexicon counts each matched word once per comment. Local emotion
   percentages round independently as in BNN and may sum to slightly more or less than 100.
   Without matches, local emotion fields stay empty. An empty topic has no tone or summary.
-- A separate Groq request uses overall sentiment counts and a platform-balanced sample of up to 80
-  retained excerpts of 220 characters each. `sampleSize` refers only to this summary call.
-  `narratives`, `aspects` and Groq emotions describe this sample. Emotion quotes come from its numbered
-  excerpts. `summarySource` and `emotionSource` identify local fallback and Groq output. Check `warnings`
+- Groq receives a redacted excerpt of up to 220 characters from every retained comment.
+  Large inputs are summarized in groups, then combined using group sizes and overall sentiment
+  counts. `sampleSize` reports the number of comments covered by a successful Groq summary.
+  Emotion quotes come from numbered excerpts. `summarySource` and `emotionSource` identify local fallback and Groq output. Check `warnings`
   and stderr for missing credentials or service failures.
 
 ### Reusing a run

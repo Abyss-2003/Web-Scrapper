@@ -79,6 +79,8 @@ class YouTubeClient:
         self.max_requests = limit('MAX_REQUESTS', 100, 500)
 
     def _get(self, result, resource, **params):
+        if getattr(self, 'cancelled', None) is not None and self.cancelled.is_set():
+            raise ApiError(reason='jobStopped')
         if result.requests >= self.max_requests:
             raise ApiError(reason='requestLimit')
         result.requests += 1

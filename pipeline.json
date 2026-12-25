@@ -2,6 +2,14 @@
   "run_name": "",
   "topics": ["NEET paper leak"],
   "data_dir": "data",
+  "analysis": {
+    "enabled": true,
+    "local_seconds": 60,
+    "youtube_seconds": 900,
+    "classification_seconds": 300,
+    "classification_comments": 100,
+    "summary_seconds": 600
+  },
   "window": {"_help": "Dates collected (posts and comments), Indian Standard Time days. Empty from/to: the last `days` days. --from/--to/--days on `pipeline up` override this.", "from": "", "to": "", "days": 2},
   "server": {"host": "127.0.0.1", "port": 8765, "token": "", "allowed_hosts": []},
   "platforms": {

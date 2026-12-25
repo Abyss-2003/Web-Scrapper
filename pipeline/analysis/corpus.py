@@ -26,9 +26,11 @@ class Corpus:
         self.by_platform = defaultdict(list)
         self._seen = set()
         self._ids = set()
+        self.fetched = 0
         self.duplicates = 0
 
     def add(self, platform, text, record_id=''):
+        self.fetched += 1  # Include media-only rows in the collection count.
         if not platform or not text or not text.strip():
             return
         key = text_key(text)
