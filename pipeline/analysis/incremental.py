@@ -16,7 +16,7 @@ from .youtube import YouTubeClient
 class IncrementalAnalysis:
     def __init__(self, cp, settings, clock=time.monotonic, *, writer=None, youtube=True):
         self.cp, self.settings, self.clock = cp, settings, clock
-        self.groq = GroqClient(cp.env)
+        self.groq = GroqClient(cp.env, event_log=getattr(cp, 'log', None))
         self.news = writer or NewsWriter(cp.env)
         self.cancelled = getattr(writer, 'cancelled', None)
         self.on_batch = self._preview if getattr(writer, 'live_progress', False) else None
@@ -33,6 +33,8 @@ class IncrementalAnalysis:
         self._thread = threading.Thread(target=self._run, name='analysis', daemon=True)
         self._previous = None
         self._merge = None
+        self._summary_retry_at = {}
+        self._groq_summaries = {}
         self._trigger_rows = 0
         self._complete = False
         self._next = {name: clock() + settings[name + '_seconds']
@@ -86,8 +88,24 @@ class IncrementalAnalysis:
                         return
                     snapshot = {k: copy.deepcopy(state.get(k)) for k in
                                 ('run_id', 'topics', 'topic_parents', 'merge')}
-                report = preview_run(self.cp.run_dir, snapshot, self.groq, self._snapshots.copy())
+                now = self.clock()
+                due_topics = ({topic for topic in snapshot['topics']
+                               if now >= self._summary_retry_at.get(topic, 0)}
+                              if not changed_only else set())
+                target = getattr(getattr(self.news, 'agent', None), 'job', {}).get('topic')
+                if target in due_topics:
+                    due_topics = {target}
+                report = preview_run(
+                    self.cp.run_dir, snapshot, self.groq, self._snapshots.copy(),
+                    summary_topics=due_topics,
+                    summary_minimum=self.settings['classification_comments'])
                 if report['topics']:
+                    for item in report['topics']:
+                        progress = item.get('progress') or {}
+                        relevant = max(0, item['totalComments'] - progress.get('pending', item['totalComments']))
+                        if item['topic'] in due_topics and relevant >= self.settings['classification_comments']:
+                            self._summary_retry_at[item['topic']] = (
+                                now + self.settings['summary_seconds'])
                     self.publish(report)
                     self._preview_generation = generation
             except Exception as error:
@@ -198,6 +216,15 @@ class IncrementalAnalysis:
             print(f"MongoDB sync complete for run {report['runId']}", flush=True)
 
     def publish(self, report):
+        summary_fields = ('aiSummary', 'keyTakeaway', 'summarySource', 'narratives', 'aspects')
+        for item in report['topics']:
+            topic = item['topic']
+            if item.get('summarySource') == 'groq' and item.get('aiSummary'):
+                self._groq_summaries[topic] = {
+                    key: item[key] for key in summary_fields if key in item
+                }
+            elif topic in self._groq_summaries:
+                item.update(self._groq_summaries[topic])
         # A timer can fire without a change to any reaction. Avoid rewriting unchanged reports.
         stable = [{k: v for k, v in item.items() if k not in ('generatedAt', 'youtubeSource', 'youtubeWindow')}
                   for item in report['topics']]

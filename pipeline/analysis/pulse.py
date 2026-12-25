@@ -129,7 +129,7 @@ def summarize(client, topic, sample, *, counts=None, cache=None, allow_request=T
         return _empty()
     if cache:
         key = fingerprint('summary-v2', SYSTEM, MERGE_SYSTEM, topic, client.models, sample, counts)
-        cached = None if live and allow_request else cache.get(key)
+        cached = cache.get(key)
         if cached:
             return cached
     if not allow_request:

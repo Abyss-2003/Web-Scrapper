@@ -328,14 +328,15 @@ def cmd_merge(args):
     return 0
 
 
-def _analyze(run_dir, state, env, offline=False, refresh=False):
+def _analyze(run_dir, state, env, offline=False, refresh=False, classification_batch_size=64):
     from pipeline.analysis.pipeline import analyze_run
     print(f'Analyzing comments for run {state["run_id"]}...', flush=True)
     from pipeline.analysis.mongo import NewsWriter
     writer = NewsWriter(env)
     if not offline and not writer.uri:
         raise ConfigError('Set PIPELINE_MONGODB_URI or use --offline for a console preview.')
-    report = analyze_run(run_dir, state, env, offline=offline, refresh=refresh)
+    report = analyze_run(run_dir, state, env, offline=offline, refresh=refresh,
+                         classification_batch_size=classification_batch_size)
     for item in report['topics']:
         print(f'{item["topic"]}: {item["totalComments"]:,} unique comments ({item["source"]})')
         for warning in item['warnings']:
@@ -355,7 +356,8 @@ def _analyze(run_dir, state, env, offline=False, refresh=False):
 def cmd_analyze(args):
     config, run_dir, state = _load_run(args)
     env = {} if args.offline else {**load_dotenv(Path(config['_root']) / '.env'), **os.environ}
-    return _analyze(run_dir, state, env, args.offline, args.refresh)
+    return _analyze(run_dir, state, env, args.offline, args.refresh,
+                    config['analysis']['classification_batch_size'])
 
 
 # ---------------------------------------------------------------- diagnose

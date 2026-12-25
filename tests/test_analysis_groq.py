@@ -48,10 +48,108 @@ class Transport(unittest.TestCase):
 
 
 class Groq(unittest.TestCase):
-    def client(self, responses, **env):
+    def client(self, responses, *, event_log=None, **env):
         self.request = Mock(side_effect=responses)
         self.sleep = Mock()
-        return GroqClient({'GROQ_API_KEY': 'test', **env}, request=self.request, sleep=self.sleep, clock=lambda: 10)
+        if event_log is None:
+            event_log = Mock()
+        return GroqClient({'GROQ_API_KEY': 'test', **env}, request=self.request, sleep=self.sleep,
+                           clock=lambda: 10, event_log=event_log)
+
+    def test_logs_request_start_and_success_without_credentials_or_payload(self):
+        event_log = Mock()
+        client = self.client([completion()], event_log=event_log)
+        client.complete_json('private prompt', {'comment': 'private text'})
+        logged = repr(event_log.emit.call_args_list)
+        self.assertIn('request started', logged)
+        self.assertIn('request succeeded', logged)
+        self.assertIn(DEFAULT_MODELS[0], logged)
+        self.assertNotIn('test', logged)
+        self.assertNotIn('private', logged)
+
+    def test_logs_provider_errors_retries_and_exhaustion(self):
+        event_log = Mock()
+        client = self.client([ApiError(429, reason='quotaExceeded', retry_after='3.5'), completion()],
+                             event_log=event_log)
+        client.complete_json('prompt', {})
+        messages = [call.args[0] for call in event_log.emit.call_args_list]
+        self.assertTrue(any('switching from rate-limited model' in message for message in messages))
+        self.assertIn('request succeeded', messages[-1])
+        error_call = next(call for call in event_log.emit.call_args_list
+                          if 'switching from rate-limited model' in call.args[0])
+        self.assertEqual(error_call.kwargs['data']['status'], 429)
+        self.assertEqual(error_call.kwargs['data']['provider_reason'], 'quotaExceeded')
+        self.assertEqual(error_call.kwargs['data']['retry_seconds'], 3.5)
+
+        event_log.reset_mock()
+        client = self.client([ApiError(503)] * 4, event_log=event_log, GROQ_MODELS='only,another')
+        with self.assertRaisesRegex(GroqError, 'HTTP 503'):
+            client.complete_json('prompt', {})
+        self.assertTrue(any('request attempts exhausted' in call.args[0]
+                            for call in event_log.emit.call_args_list))
+
+    def test_default_models_switch_away_from_rate_limited_model(self):
+        client = self.client([ApiError(429, retry_after='60'), completion(), completion()])
+        self.assertEqual(client.models, ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b'])
+        self.assertEqual(client.complete_json('prompt', {})[1], 'qwen/qwen3.8-27b')
+        self.assertEqual(client.complete_json('prompt', {})[1], 'qwen/qwen3.8-27b')
+        models = [call.kwargs['json']['model'] for call in self.request.call_args_list]
+        self.assertEqual(models, ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'qwen/qwen3.8-27b'])
+        self.assertNotIn(60, [call.args[0] for call in self.sleep.call_args_list])
+
+    def test_rechecks_fallback_models_after_their_cooldowns_expire(self):
+        now = [10.0]
+
+        def sleep(seconds):
+            now[0] += seconds
+
+        request = Mock(side_effect=[
+            ApiError(429, retry_after='20'),
+            ApiError(429, retry_after='5'),
+            completion(),
+        ])
+        client = GroqClient({'GROQ_API_KEY': 'test', 'GROQ_MODELS': 'm1,m2'},
+                            request=request, sleep=sleep, clock=lambda: now[0], event_log=Mock())
+        self.assertEqual(client.complete_json('prompt', {})[1], 'm2')
+        self.assertEqual([call.kwargs['json']['model'] for call in request.call_args_list], ['m1', 'm2', 'm2'])
+        self.assertEqual(now[0], 16.0)
+
+    def test_logs_unexpected_request_errors_without_leaking_exception_text(self):
+        event_log = Mock()
+        key = 'gsk_test_secret_key_1234567890'
+        client = self.client([RuntimeError(f'failed with {key}')], event_log=event_log,
+                             GROQ_API_KEY=key)
+        with self.assertRaisesRegex(RuntimeError, 'failed with'):
+            client.complete_json('prompt', {})
+        logged = repr(event_log.emit.call_args_list)
+        self.assertIn('request failed unexpectedly', logged)
+        self.assertIn('RuntimeError', logged)
+        self.assertIn('Traceback (most recent call last)', logged)
+        self.assertIn('failed with [redacted-key]', logged)
+        self.assertNotIn(key, logged)
+
+    def test_logs_missing_key_authentication_and_invalid_completion_errors(self):
+        event_log = Mock()
+        client = self.client([], event_log=event_log, GROQ_API_KEY=' , ')
+        with self.assertRaisesRegex(GroqError, 'missing GROQ_API_KEY'):
+            client.complete_json('prompt', {})
+        self.assertIn('missing GROQ_API_KEY', event_log.emit.call_args.args[0])
+
+        event_log.reset_mock()
+        client = self.client([ApiError(401)], event_log=event_log, GROQ_MODELS='only')
+        with self.assertRaisesRegex(GroqError, 'authentication'):
+            client.complete_json('prompt', {})
+        self.assertTrue(any('authentication error' in call.args[0]
+                            for call in event_log.emit.call_args_list))
+
+        event_log.reset_mock()
+        client = self.client([completion('not json')] * 2, event_log=event_log, GROQ_MODELS='only')
+        with self.assertRaisesRegex(GroqError, 'invalid JSON completion'):
+            client.complete_json('prompt', {})
+        self.assertTrue(any('response rejected' in call.args[0]
+                            for call in event_log.emit.call_args_list))
+        self.assertTrue(any('request attempts exhausted' in call.args[0]
+                            for call in event_log.emit.call_args_list))
 
     def test_missing_key_never_calls_api(self):
         client = self.client([], GROQ_API_KEY=' ,, ')
@@ -107,9 +205,10 @@ class Groq(unittest.TestCase):
     def test_invalid_and_excessive_retry_after_bounded(self):
         for header, delay in [(None, 5), ('abc', 5), ('inf', 5), ('-1', 5), ('0.2', 1), ('99999', 60)]:
             with self.subTest(header=header):
-                client = self.client([ApiError(429, retry_after=header), completion()])
+                client = self.client([ApiError(429, retry_after=header), completion()], GROQ_MODELS='only')
                 client.complete_json('prompt', {})
-                self.sleep.assert_called_once_with(delay)
+                waits = [call.args[0] for call in self.sleep.call_args_list]
+                self.assertTrue(any(abs(wait - delay) < 1e-6 for wait in waits))
 
     def test_unavailable_model_skipped_and_transient_failure_retried(self):
         client = self.client([ApiError(404), ApiError(503), completion()], GROQ_MODELS='gone,working')
@@ -128,7 +227,7 @@ class Groq(unittest.TestCase):
                 self.sleep.assert_not_called()
 
     def test_exhausted_retries_no_sleep_after_final_attempt(self):
-        client = self.client([ApiError()] * 4)
+        client = self.client([ApiError()] * 4, GROQ_MODELS='only,another')
         with self.assertRaisesRegex(GroqError, 'network error'):
             client.complete_json('prompt', {})
         self.assertEqual(self.request.call_count, 4)

@@ -9,13 +9,15 @@ from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from collectors.common.window import TimeWindow, resolve_window
 from pipeline.util import iso_to_ts, read_json, utc_now_iso
-from .classify import classify
+from .classify import BATCH_SIZE, classify
 from .corpus import read_comments
 from .groq import GroqClient, GroqError
 from .pulse import summarize
 from .storage import open_cache, youtube_records
 from .vader_pulse import generate_pulse_insights
 from .youtube import YouTubeClient
+
+SUMMARY_SAMPLE_SIZE = 32
 
 
 def _snapshot(folder, state, live=False):
@@ -54,16 +56,26 @@ def _window(task, state, merged_at):
     return TimeWindow(window.start, int(min(filter(None, bounds), default=0)))
 
 
-def analyze_topic(topic, corpus, scorer, groq, cache, warnings, *, cycle=None):
+def analyze_topic(topic, corpus, scorer, groq, cache, warnings, *, cycle=None,
+                  classification_batch_size=BATCH_SIZE):
     minimum = cycle.minimum if cycle else 1
-    kept, scores, stats = classify(corpus, topic, scorer, groq, cache, warnings, minimum,
-                                   getattr(cycle, 'on_batch', None), live=cycle is not None)
+    batch_size = getattr(cycle, 'settings', {}).get('classification_batch_size', classification_batch_size)
+    kept, scores, stats, classified = classify(corpus, topic, scorer, groq, cache, warnings, minimum,
+                                               getattr(cycle, 'on_batch', None), live=cycle is not None,
+                                               batch_size=batch_size)
     metrics = kept.metrics(scorer, scores)
     local = generate_pulse_insights(metrics, topic, (t for group in kept.by_platform.values() for t in group))
-    sample = kept.sample(len(kept)) if groq is not None else []
+    is_preview = bool(cycle and getattr(cycle, 'preview', False))
+    sample_corpus = classified if is_preview else kept
+    sample = sample_corpus.sample(SUMMARY_SAMPLE_SIZE) if groq is not None else []
+    allow_summary = cycle is None or cycle.summary
+    if is_preview:
+        allow_summary = allow_summary and len(classified) >= cycle.summary_minimum
+    elif cycle and cycle.summary and topic in getattr(cycle, '_groq_summaries', {}):
+        allow_summary = False
     try:
         pulse = summarize(groq, topic, sample, counts=metrics['sentimentCounts'], cache=cache,
-                          allow_request=cycle is None or cycle.summary, live=cycle is not None)
+                          allow_request=allow_summary, live=cycle is not None and not is_preview)
     except GroqError as error:
         warnings.append(str(error))
         pulse = summarize(None, topic, [])
@@ -81,15 +93,14 @@ def analyze_topic(topic, corpus, scorer, groq, cache, warnings, *, cycle=None):
     }
 
 
-def preview_run(run_dir, state, groq, snapshots):
+def preview_run(run_dir, state, groq, snapshots, *, summary_topics=(), summary_minimum=100):
     """Score the latest complete merge using only committed labels and saved YouTube rows."""
     path, merged_at = _snapshot(Path(run_dir) / 'unified', state, live=True)
     parents = state.get('topic_parents') or {}
     topics = [t for t in state['topics'] if t not in parents]
     corpora = read_comments(path, state['run_id'], topics, parents)
     scorer = SentimentIntensityAnalyzer()
-    # Reuse the same cache keys as full analysis without issuing provider requests.
-    local = SimpleNamespace(minimum=float('inf'), summary=False)
+    # Reuse cached labels; only the bounded summary may call the provider.
     results = []
     with open_cache(Path(run_dir), False) as cache:
         for topic, corpus in corpora.items():
@@ -97,11 +108,14 @@ def preview_run(run_dir, state, groq, snapshots):
                 for record in snapshots[topic][1]:
                     corpus.add('youtube', record['text'])
             if corpus:
+                local = SimpleNamespace(minimum=float('inf'), summary=topic in summary_topics,
+                                        summary_minimum=summary_minimum, preview=True)
                 results.append(analyze_topic(topic, corpus, scorer, groq, cache, [], cycle=local))
     return {'runId': state['run_id'], 'mergedAt': merged_at, 'topics': results}
 
 
-def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None):
+def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None,
+                classification_batch_size=BATCH_SIZE):
     folder = Path(run_dir) / 'unified'
     path, merged_at = _snapshot(folder, state, live=cycle is not None)
     tasks = {}
@@ -143,7 +157,8 @@ def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None
                 records, source = youtube_records(Path(run_dir), topic, window, youtube, refresh, warnings)
             for record in records:
                 corpus.add('youtube', record['text'])
-            result = analyze_topic(topic, corpus, scorer, groq, cache, warnings, cycle=cycle)
+            result = analyze_topic(topic, corpus, scorer, groq, cache, warnings, cycle=cycle,
+                                   classification_batch_size=classification_batch_size)
             result['youtubeSource'] = source
             result['youtubeWindow'] = (None if source == 'offline' else
                                        {'from': window.start_iso, 'to': window.end_iso})

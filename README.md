@@ -274,6 +274,7 @@ PIPELINE_VADER_SECONDS=60
 PIPELINE_YOUTUBE_SECONDS=900
 PIPELINE_GROQ_CLASSIFICATION_SECONDS=300
 PIPELINE_GROQ_CLASSIFICATION_COMMENTS=100
+PIPELINE_GROQ_CLASSIFICATION_BATCH_SIZE=64
 PIPELINE_GROQ_SUMMARY_SECONDS=600
 PIPELINE_RELATED_CHECK_MINUTES=10
 PIPELINE_CONTINUOUS_PAUSE_SECONDS=300
@@ -282,18 +283,21 @@ PIPELINE_INSTAGRAM_PASS_PAUSE_MINUTES=5
 PIPELINE_REDDIT_PASS_PAUSE_MINUTES=5
 ```
 
-Each Groq deadline and the final analysis pass reclassify every eligible comment, including
-previously excluded ones, then summarize all retained comments. An unchanged input still gets
-a fresh pass. A count-triggered classification also revisits the whole topic. Passes run serially,
-so slow requests can delay later updates. Local previews reuse committed labels between passes.
-Standalone `analyze` reuses cached results unless you request a refresh.
+Live analysis classifies only uncached comments; repeated deadlines reuse validated labels rather
+than spending quota to reclassify unchanged comments. New comments are processed once they meet
+the classification threshold, and an early Groq summary can be generated from 32 already-classified
+comments once the configured threshold is met (100 by default). Full analysis summaries also use
+at most 32 representative retained comments instead of submitting the full corpus. Summary results
+are cached by their inputs and configuration. Standalone `analyze` reuses cached results unless
+you request a refresh.
 
-**Online analysis sends excerpts of all eligible comments to Groq.** The client sends the topic,
-platform and up to 400 characters per comment in batches of 32. Live passes include small topics.
-It omits author and URL columns and applies the pipeline's email and credential redaction to text.
-Free text and local quotes can still contain personal information. Keep the run folder private.
-For N eligible comments, budget `ceil(N / 32)` classification calls per full pass, plus one or
-more summary calls before retries. Use `--offline` to prevent all provider calls and ignore saved AI results.
+**Online analysis sends comment excerpts to Groq.** Classification sends the topic, platform and
+up to 400 characters per uncached comment in batches of 64 by default. Set
+`PIPELINE_GROQ_CLASSIFICATION_BATCH_SIZE` to change the batch size. It omits author and URL columns and
+applies the pipeline's email and credential redaction to text. Free text and local quotes can still
+contain personal information. Keep the run folder private. For N new eligible comments, budget
+`ceil(N / batch_size)` classification calls, plus bounded summary calls and retries. Use `--offline` to
+prevent all provider calls and ignore saved AI results.
 
 ### Analysis fields
 
@@ -319,9 +323,8 @@ Each entry in `topics` describes one parent topic, including its keyword and rel
   keywords. The six-emotion English lexicon counts each matched word once per comment. Local emotion
   percentages round independently as in BNN and may sum to slightly more or less than 100.
   Without matches, local emotion fields stay empty. An empty topic has no tone or summary.
-- Groq receives a redacted excerpt of up to 220 characters from every retained comment.
-  Large inputs are summarized in groups, then combined using group sizes and overall sentiment
-  counts. `sampleSize` reports the number of comments covered by a successful Groq summary.
+- Groq summaries use a redacted sample of up to 32 retained comments; early live summaries
+  use only Groq-classified comments. `sampleSize` reports the number covered by a successful summary.
   Emotion quotes come from numbered excerpts. `summarySource` and `emotionSource` identify local fallback and Groq output. Check `warnings`
   and stderr for missing credentials or service failures.
 
@@ -338,7 +341,10 @@ on subsequent runs. `--refresh` bypasses cached results. Combine it with `--offl
 scores using saved data. An unreadable input or failed merge returns a nonzero exit code.
 
 For key rotation use `GROQ_API_KEYS` (comma-separated) or `GROQ_API_KEY_1` through `GROQ_API_KEY_3`.
-`GROQ_MODELS` sets the ordered model list, defaulting to `openai/gpt-oss-120b,openai/gpt-oss-20b`.
+`GROQ_MODELS` sets the ordered model list, defaulting to
+`openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b`. When all configured API keys
+are rate-limited for a model, the client cools down that model and switches to the next
+available model; it waits for the earliest cooldown only when every model is rate-limited.
 YouTube also accepts `GOOGLE_API_KEY` or the first entry in `GOOGLE_API_KEYS`. Per-topic limits
 are configurable with `BHB_YOUTUBE_MAX_VIDEOS` (25), `BHB_YOUTUBE_MAX_COMMENTS` (2,000),
 `BHB_YOUTUBE_MAX_COMMENTS_PER_VIDEO` (400), `BHB_YOUTUBE_MAX_DURATION_MIN` (90) and

@@ -23,7 +23,8 @@ PIPELINE_DEFAULTS = {
     'server': {'host': '127.0.0.1', 'port': 8765, 'token': ''},
     'platforms': {},
     'analysis': {'enabled': True, 'local_seconds': 60, 'youtube_seconds': 900,
-                 'classification_seconds': 300, 'classification_comments': 100, 'summary_seconds': 600},
+                 'classification_seconds': 300, 'classification_comments': 100,
+                 'classification_batch_size': 64, 'summary_seconds': 600},
     # The dates collected, for every platform (posts and comments): IST days, both ends inclusive. Without from/to,
     # the last `days` days (0: no date limit). --from / --to / --days on `pipeline up` override these.
     'window': {'from': '', 'to': '', 'days': 2},
@@ -196,6 +197,7 @@ def _apply_run_timers(config, root):
         'YOUTUBE_SECONDS': ('analysis', 'youtube_seconds', 1),
         'GROQ_CLASSIFICATION_SECONDS': ('analysis', 'classification_seconds', 1),
         'GROQ_CLASSIFICATION_COMMENTS': ('analysis', 'classification_comments', 1),
+        'GROQ_CLASSIFICATION_BATCH_SIZE': ('analysis', 'classification_batch_size', 1),
         'GROQ_SUMMARY_SECONDS': ('analysis', 'summary_seconds', 1),
     }
 

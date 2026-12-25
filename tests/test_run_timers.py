@@ -25,6 +25,7 @@ PIPELINE_VADER_SECONDS=2
 PIPELINE_YOUTUBE_SECONDS=3
 PIPELINE_GROQ_CLASSIFICATION_SECONDS=4
 PIPELINE_GROQ_CLASSIFICATION_COMMENTS=5
+PIPELINE_GROQ_CLASSIFICATION_BATCH_SIZE=64
 PIPELINE_GROQ_SUMMARY_SECONDS=6
 PIPELINE_RELATED_CHECK_MINUTES=7
 PIPELINE_CONTINUOUS_PAUSE_SECONDS=8
@@ -32,7 +33,8 @@ PIPELINE_X_PASS_PAUSE_MINUTES=0
 PIPELINE_INSTAGRAM_PASS_PAUSE_MINUTES=9""")
         cfg = load_pipeline_config(self.path)
         self.assertEqual(cfg['analysis'], dict(enabled=True, local_seconds=2, youtube_seconds=3,
-                         classification_seconds=4, classification_comments=5, summary_seconds=6))
+                         classification_seconds=4, classification_comments=5,
+                         classification_batch_size=64, summary_seconds=6))
         self.assertEqual(cfg['policies']['live_merge_seconds'], 0)
         self.assertEqual(cfg['policies']['merge_debounce_seconds'], 1)
         self.assertEqual(cfg['policies']['continuous_pause_seconds'], 8)
@@ -51,12 +53,13 @@ PIPELINE_INSTAGRAM_PASS_PAUSE_MINUTES=9""")
         self.assertEqual(load_pipeline_config(self.path, explicit)['policies']['continuous_pause_seconds'], 12)
 
     def test_invalid_timer_names_setting_without_echoing_value(self):
-        for bad in ('0', '-1', '1.5', 'secret', '10m'):
-            with self.subTest(bad=bad):
-                self.env.write_text('PIPELINE_YOUTUBE_SECONDS=' + bad)
-                with self.assertRaisesRegex(ConfigError, 'PIPELINE_YOUTUBE_SECONDS') as error:
-                    load_pipeline_config(self.path)
-                self.assertNotIn('secret', str(error.exception))
+        for variable in ('PIPELINE_YOUTUBE_SECONDS', 'PIPELINE_GROQ_CLASSIFICATION_BATCH_SIZE'):
+            for bad in ('0', '-1', '1.5', 'secret', '10m'):
+                with self.subTest(variable=variable, bad=bad):
+                    self.env.write_text(f'{variable}={bad}')
+                    with self.assertRaisesRegex(ConfigError, variable) as error:
+                        load_pipeline_config(self.path)
+                    self.assertNotIn('secret', str(error.exception))
 
     def test_run_limit_settings(self):
         defaults = load_pipeline_config(self.path)['policies']

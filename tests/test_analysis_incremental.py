@@ -71,9 +71,9 @@ class Live(unittest.TestCase):
         self.assertEqual(item['summarySource'], 'groq')
         self.assertEqual(self.tick(600)['aiSummary'], 'ok')
         saved = self.sync.call_count
-        self.tick(901)
-        self.tick(1201)
-        self.assertEqual(self.request.call_count, 10)
+        saved_requests = self.request.call_count
+        self.tick(601)
+        self.assertEqual(self.request.call_count, saved_requests)
         self.assertEqual(self.sync.call_count, saved)
 
     def test_remote_previews_continue_during_blocked_groq_and_never_regress(self):
@@ -90,10 +90,13 @@ class Live(unittest.TestCase):
 
         writer = SimpleNamespace(live_progress=True, uri='remote', pending=None, sync=save,
                                  cancelled=threading.Event())
-        settings = dict(PIPELINE_DEFAULTS['analysis'], local_seconds=0.05, classification_comments=32)
+        settings = dict(PIPELINE_DEFAULTS['analysis'], local_seconds=0.05, classification_comments=32,
+                        classification_batch_size=32)
         worker = IncrementalAnalysis(self.cp, settings, writer=writer, youtube=False)
 
-        def classify_batch(prompt, data):
+        def classify_batch(system, data):
+            if 'Classify each comment' not in system:
+                return {'summary': 'Groq preview summary'}, 'test'
             if data['comments'][0]['text'] == 'comment 32':
                 self.assertEqual(reports[-1]['classified'], 32)
                 with self.cp.lock:
@@ -104,12 +107,39 @@ class Live(unittest.TestCase):
 
         worker.groq.complete_json = Mock(side_effect=classify_batch)
         worker.tick()
-        self.assertEqual(worker.groq.complete_json.call_count, 2)
+        self.assertEqual(worker.groq.complete_json.call_count, 3)
         self.assertEqual(reports[0]['pending'], 64)
         self.assertEqual(reports[-1], dict(fetched=70, unique=70, classified=64, excluded=2, pending=6))
         self.assertEqual([r['fetched'] for r in reports], sorted(r['fetched'] for r in reports))
+        self.assertEqual(worker.groq.complete_json.call_count, 3)
 
-    def test_each_groq_deadline_revisits_all_rows_including_previous_exclusions(self):
+    def test_groq_summary_reaches_backend_before_full_classification_finishes(self):
+        self.merge(160)
+        reports = []
+        writer = SimpleNamespace(live_progress=True, uri='remote', pending=None,
+                                 sync=lambda report: reports.append(report) or True,
+                                 cancelled=threading.Event())
+        settings = dict(PIPELINE_DEFAULTS['analysis'], classification_comments=100)
+        worker = IncrementalAnalysis(self.cp, settings, lambda: self.now, writer=writer, youtube=False)
+
+        def complete(system, data):
+            if 'Classify each comment' in system:
+                return {'labels': [{'id': row['id'], 'label': 'neutral'} for row in data['comments']]}, 'test'
+            return {'summary': 'Groq summary', 'keyTakeaway': 'A grounded takeaway.'}, 'test'
+
+        worker.groq.complete_json = Mock(side_effect=complete)
+        self.now = 1
+        with patch('pipeline.analysis.incremental.utc_now_iso', return_value='2025-01-02T12:00:00Z'):
+            worker.tick()
+        item = reports[-1]['topics'][0]
+        summary_reports = [report['topics'][0] for report in reports
+                           if report['topics'][0]['summarySource'] == 'groq']
+        self.assertTrue(summary_reports)
+        self.assertEqual(summary_reports[0]['progress']['classified'], 128)
+        self.assertEqual(summary_reports[0]['sampleSize'], 32)
+        self.assertEqual(item['summarySource'], 'groq')
+
+    def test_groq_deadline_reuses_cached_labels_instead_of_reclassifying(self):
         self.merge(97)
         self.worker._youtube = None
         self.worker._next.update(classification=20, summary=25)
@@ -126,10 +156,11 @@ class Live(unittest.TestCase):
 
         self.worker.groq.complete_json = Mock(side_effect=answer)
         self.assertEqual(self.tick(20)['totalComments'], 96)
-        self.assertEqual(self.tick(25)['totalComments'], 97)
+        self.assertEqual(self.tick(25)['totalComments'], 96)
         expected = [f'comment {i}' for i in range(97)]
-        self.assertEqual(labels, expected * 2)
-        self.assertEqual(summaries, [expected[1:], expected])
+        self.assertEqual(labels, expected)
+        self.assertEqual([len(sample) for sample in summaries], [32])
+        self.assertLessEqual(set(summaries[0]), set(expected[1:]))
 
     def test_fetched_includes_empty_and_repeated_rows(self):
         self.merge(2)
@@ -140,11 +171,11 @@ class Live(unittest.TestCase):
                          dict(fetched=4, unique=2, classified=0, excluded=0, pending=2))
 
     def test_row_trigger_and_completed_dashboard_without_exit(self):
+        self.worker.settings = dict(self.worker.settings, classification_batch_size=32)
         self.merge(1)
         self.request.side_effect = [response(search()), *[classification(*(['positive']*32)) for _ in range(3)],
                                     classification(*(['negative']*5)),
-                                    *[classification(*(['neutral']*32)) for _ in range(3)],
-                                    classification(*(['positive']*6)), response(completion())]
+                                    classification('positive'), response(completion())]
         self.tick(1)
         self.merge(101)
         self.assertEqual(self.tick(2)['groqClassified'], 101)
@@ -155,7 +186,7 @@ class Live(unittest.TestCase):
         self.cp._merge_requested_at = None
         self.assertEqual(self.tick(4)['groqClassified'], 102)
         self.assertEqual(self.tick(1800)['aiSummary'], 'ok')
-        self.assertEqual(self.request.call_count, 10)
+        self.assertEqual(self.request.call_count, 7)
 
     def test_new_topic_gets_its_own_first_poll_and_cadence(self):
         self.merge(1)
@@ -172,6 +203,7 @@ class Live(unittest.TestCase):
                          ['Exam', 'Next', 'Exam', 'Next'])
 
     def test_local_tick_does_not_reset_classification_count(self):
+        self.worker.settings = dict(self.worker.settings, classification_batch_size=32)
         self.merge(70)
         self.request.side_effect = [response(search()), *[classification(*(['neutral']*32)) for _ in range(3)],
                                     classification(*(['positive']*4))]

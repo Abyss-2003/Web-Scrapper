@@ -55,6 +55,10 @@ def batch(size, label):
     return {'labels': [{'id': i, 'label': label} for i in range(size, 0, -1)]}, 'model'
 
 
+def batch_labels(labels):
+    return {'labels': [{'id': i, 'label': label} for i, label in enumerate(labels, 1)]}, 'model'
+
+
 class Hybrid(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -66,9 +70,10 @@ class Hybrid(unittest.TestCase):
         for i in range(97):
             self.corpus.add('x' if i < 64 else 'reddit', f'great result {i}')
 
-    def analyze(self, refresh=False, topic='Exam'):
+    def analyze(self, refresh=False, topic='Exam', batch_size=64):
         with open_cache(self.path, refresh) as cache:
-            return analyze_topic(topic, self.corpus, self.scorer, self.client, cache, [])
+            return analyze_topic(topic, self.corpus, self.scorer, self.client, cache, [],
+                                 classification_batch_size=batch_size)
 
     def test_every_id_must_have_exactly_one_valid_label(self):
         for invalid in (True, 0, 3, 1, '2'):
@@ -81,14 +86,15 @@ class Hybrid(unittest.TestCase):
                          ['neutral', 'spam'])
 
     def test_all_batches_counted_by_comment_and_cache_reused_then_refreshed(self):
-        responses = [batch(32, 'positive'), batch(32, 'neutral'), batch(32, 'negative'), batch(1, 'negative'),
+        responses = [batch_labels(['positive'] * 32 + ['neutral'] * 32), batch(33, 'negative'),
                      ({'summary': 'Two competing views.'}, 'model')]
         self.client.complete_json.side_effect = responses * 2
         item = self.analyze()
         self.assertEqual(item['groqClassified'], 97)
-        self.assertEqual(item['sampleSize'], 97)
-        self.assertEqual({r['text'] for r in self.client.complete_json.call_args.args[1]['comments']},
-                         {f'great result {i}' for i in range(97)})
+        self.assertEqual(item['sampleSize'], 32)
+        sampled = {r['text'] for r in self.client.complete_json.call_args.args[1]['comments']}
+        self.assertEqual(len(sampled), 32)
+        self.assertLessEqual(sampled, {f'great result {i}' for i in range(97)})
         self.assertEqual(item['classificationModels'], {'model': 97})
         self.assertEqual(item['sentimentCounts'], dict(positive=32, negative=33, neutral=32))
         self.assertEqual(item['platformSentiment']['reddit']['negativePct'], 100)
@@ -97,22 +103,22 @@ class Hybrid(unittest.TestCase):
         self.assertTrue(item['keyTakeaway'])
         self.assertEqual(self.client.complete_json.call_args.args[1]['sentimentCounts'], item['sentimentCounts'])
         self.assertEqual(self.analyze()['aiSummary'], 'Two competing views.')
-        self.assertEqual(self.client.complete_json.call_count, 5)
+        self.assertEqual(self.client.complete_json.call_count, 3)
         self.assertEqual(self.scorer.polarity_scores.call_count, 97)
         self.analyze(refresh=True)
-        self.assertEqual(self.client.complete_json.call_count, 10)
+        self.assertEqual(self.client.complete_json.call_count, 6)
         self.assertEqual(self.scorer.polarity_scores.call_count, 194)
 
     def test_failed_batch_scored_locally_then_retried_without_repeating_successful_work(self):
         self.client.complete_json.side_effect = [
             batch(32, 'negative'), ({'labels': []}, 'model'), batch(32, 'neutral'), batch(1, 'positive'),
             GroqError('timeout'), batch(32, 'neutral'), ({'summary': 'updated'}, 'model')]
-        item = self.analyze()
+        item = self.analyze(batch_size=32)
         self.assertEqual(item['localClassified'], 32)
         self.assertEqual(item['sentimentCounts'], dict(positive=33, neutral=32, negative=32))
         self.assertEqual(item['summarySource'], 'local')
         self.assertEqual(item['warnings'], ['incomplete Groq classification batch', 'timeout'])
-        again = self.analyze()
+        again = self.analyze(batch_size=32)
         self.assertEqual(again['aiSummary'], 'updated')
         self.assertEqual(again['localClassified'], 0)
         self.assertEqual(again['sentimentCounts']['neutral'], 64)
