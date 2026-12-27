@@ -100,6 +100,7 @@ class Hybrid(unittest.TestCase):
         self.assertEqual(item['platformSentiment']['reddit']['negativePct'], 100)
         self.assertEqual(item['platformSentiment']['x']['neutralPct'], 50)
         self.assertEqual(item['emotionSource'], 'local')
+        self.assertTrue(item['emotionComments']['joy'].startswith('great result '))
         self.assertTrue(item['keyTakeaway'])
         self.assertEqual(self.client.complete_json.call_args.args[1]['sentimentCounts'], item['sentimentCounts'])
         self.assertEqual(self.analyze()['aiSummary'], 'Two competing views.')

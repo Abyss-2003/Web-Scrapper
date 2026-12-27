@@ -1,7 +1,7 @@
 """Finding a topic's posts: Instagram's keyword search page (or a profile's grid), scrolled the way a person
 would, keeping the JSON the page loads on the way. Posts still missing their basics afterwards (owner, date,
-counts) are opened one by one. The keyword is always searched without spaces: first on the keyword search page,
-then as a hashtag page.
+counts) are opened one by one. The exact keyword is searched first; if it finds no posts, a compacted keyword and
+then a compacted hashtag are tried as fallbacks.
 """
 
 from dataclasses import dataclass, field
@@ -105,9 +105,13 @@ class PostSearch:
 
     @staticmethod
     def _attempts(query):
-        """Always search without spaces: the keyword search first, then the hashtag page."""
+        """Try the exact keyword first, then compact keyword and hashtag fallbacks."""
         compact = without_spaces(query)
-        return [('keyword', compact), ('tag', compact)]
+        attempts = [('keyword', query)]
+        if compact != query:
+            attempts.append(('keyword', compact))
+        attempts.append(('tag', compact))
+        return attempts
 
     # ------------------------------------------------------------------ one search
     def _search(self, query, mode=None):

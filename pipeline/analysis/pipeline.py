@@ -8,13 +8,13 @@ from types import SimpleNamespace
 from vaderSentiment.vaderSentiment import SentimentIntensityAnalyzer
 
 from collectors.common.window import TimeWindow, resolve_window
-from pipeline.util import iso_to_ts, read_json, utc_now_iso
+from pipeline.util import iso_to_ts, read_json, redact, utc_now_iso
 from .classify import BATCH_SIZE, classify
 from .corpus import read_comments
 from .groq import GroqClient, GroqError
 from .pulse import summarize
 from .storage import open_cache, youtube_records
-from .vader_pulse import generate_pulse_insights
+from .vader_pulse import emotion_examples, generate_pulse_insights
 from .youtube import YouTubeClient
 
 SUMMARY_SAMPLE_SIZE = 32
@@ -84,6 +84,13 @@ def analyze_topic(topic, corpus, scorer, groq, cache, warnings, *, cycle=None,
     for field, fallback in local.items():
         if not pulse.get(field):
             pulse[field] = fallback
+    if pulse.get('emotionBreakdown'):
+        comments = (text for group in kept.by_platform.values() for text in group)
+        for emotion, example in emotion_examples(comments).items():
+            if pulse['emotionBreakdown'].get(emotion, 0) and emotion not in pulse['emotionComments']:
+                pulse['emotionComments'][emotion] = ' '.join(
+                    redact(example, hide_user_paths=True).split()
+                )[:220]
     return {
         'topic': topic, 'generatedAt': utc_now_iso(),
         'source': 'vader+groq' if pulse['model'] or stats['groqClassified'] else 'vader',

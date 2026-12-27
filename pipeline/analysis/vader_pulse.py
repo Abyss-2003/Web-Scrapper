@@ -46,6 +46,18 @@ def score_emotions(comments):
     return max(counts, key=counts.get).title(), {k: (200 * v + total) // (2 * total) for k, v in counts.items()}
 
 
+def emotion_examples(comments):
+    examples, strengths = {}, {}
+    for text in comments:
+        tokens = set(re.findall("[a-z']+", text.lower()))
+        for emotion, words in EMOTION_LEXICON.items():
+            strength = len(tokens.intersection(words))
+            if strength > strengths.get(emotion, 0):
+                examples[emotion] = text
+                strengths[emotion] = strength
+    return examples
+
+
 def tone_of(pos, neg):
     net = pos - neg
     if min(pos, neg) >= 25 and abs(net) < 20:
