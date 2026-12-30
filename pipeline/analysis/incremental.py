@@ -188,24 +188,26 @@ class IncrementalAnalysis:
         for name in due | {'local'}:
             self._next[name] = now + self.settings[name + '_seconds']
 
-    def youtube_records(self, topic, window, warnings):
+    def youtube_records(self, topic, window, warnings, *, related_topics=()):
         """Keep the last poll's provenance and warnings intact while local comments change."""
+        related = tuple(related_topics or ())
         if self._youtube is None:
             self._youtube_deadlines[topic] = float('inf')
-            self._snapshots[topic] = (window, [], 'offline', [])
+            self._snapshots[topic] = (window, [], 'offline', [], related)
             return [], 'offline', window
         deadline = self._youtube_deadlines.get(topic)
         previous = self._snapshots.get(topic)
         if (previous is None or previous[0].start != window.start or previous[0].end > window.end
-                or (not self._closing and self._poll_at >= deadline)):
+                or previous[4] != related or (not self._closing and self._poll_at >= deadline)):
             notes = []
             records, source = youtube_records(self.cp.run_dir, topic, window, self._youtube,
-                                             deadline is not None, notes, incremental=True)
-            self._snapshots[topic] = (window, records, source, notes)
+                                             deadline is not None, notes, incremental=True,
+                                             related_topics=related)
+            self._snapshots[topic] = (window, records, source, notes, related)
             self._youtube_deadlines[topic] = self._poll_at + self.settings['youtube_seconds']
             if self.on_batch and records:
                 self._preview()
-        window, records, source, notes = self._snapshots[topic]
+        window, records, source, notes, _ = self._snapshots[topic]
         warnings.extend(notes)
         return records, source, window
 

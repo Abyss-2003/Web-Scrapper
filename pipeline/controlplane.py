@@ -43,7 +43,7 @@ from pipeline.report import render_report
 from pipeline.sessions import all_statuses
 from pipeline.store import RunStore
 from pipeline.util import (atomic_write_bytes, human_duration, iso_to_ts, kill_tree, pid_alive, popen_group_kwargs,
-                           topic_slug, utc_now_iso)
+                           read_json, topic_slug, utc_now_iso)
 
 SEVERITY_RANK = {'info': 0, 'warning': 1, 'error': 2, 'critical': 3}
 SESSION_REFRESH_SECONDS = 600   # how often the dashboard's sign-in dates are read again
@@ -68,6 +68,28 @@ def find_run(data_dir, run):
     if not (path / 'state.json').exists():
         raise ValueError(f'Run {run} not found in {runs}.')
     return path
+
+
+def find_stopped_runs(data_dir):
+    """Return run IDs in data_dir/runs that were stopped or interrupted before finishing, oldest first."""
+    from pipeline.store import STATE_VERSION
+    runs = Path(data_dir) / 'runs'
+    found = []
+    for path in runs.glob('*/state.json'):
+        state = read_json(path)
+        if not isinstance(state, dict) or state.get('version') != STATE_VERSION:
+            continue
+        if state.get('limit_reached'):
+            continue
+        status = state.get('status')
+        tasks = (state.get('tasks') or {}).values()
+        unfinished = any((t.get('state') in ACTIVE_STATES or t.get('state') == TaskState.BLOCKED)
+                         and not t.get('closed') for t in tasks)
+        is_stopped = (status in ('stopped', 'running', 'waiting_for_human', 'on_hold')
+                      or (status == 'completed' and bool(state.get('stop_requested')) and unfinished))
+        if is_stopped:
+            found.append((float(state.get('created_ts') or 0.0), path.parent.name))
+    return [run_id for _, run_id in sorted(found)]
 
 
 class LocalWorkers:
@@ -151,7 +173,8 @@ class LocalWorkers:
 
 
 class ControlPlane:
-    def __init__(self, config, manifests, *, topics=None, resume=None, run_name=None, console=True, env=None):
+    def __init__(self, config, manifests, *, topics=None, resume=None, resume_all=False, run_name=None,
+                 console=True, env=None, window=None):
         self.config = config
         self.root = Path(config['_root'])
         data_dir = Path(config['data_dir'])
@@ -168,6 +191,7 @@ class ControlPlane:
         self.lock = threading.RLock()
         self.commands = defaultdict(list)
         self.resumed = resume is not None
+        self._resume_all = bool(resume_all)
         self._snapshot_cache = (0, None)
         self._sessions_cache = (0, {})
         self._merge_requested_at = None
@@ -199,6 +223,9 @@ class ControlPlane:
         if self.policies.get('continuous') or self.state.get('continuous'):
             self.policies['continuous'] = self.state['continuous'] = True
         self.state.setdefault('stop_requested', False)
+        self.state.setdefault('active_seconds', 0.0)
+        if not self.resumed and window is not None:
+            self.state['window'] = dict(window)
         self.state.setdefault('topic_parents', {})   # related topic -> the topic it was found for
         self.state.setdefault('related', {})         # topic -> what the last search for related topics found
         self.state.setdefault('keywords', {})        # topic -> keywords added by hand; their rows go to the topic's CSV
@@ -227,6 +254,9 @@ class ControlPlane:
         self.probes.on_change(self._probe_changed)
         self.workers = LocalWorkers(self)
         self.started_ts = time.time()
+        self._active_checkpoint_ts = self.started_ts
+        self._active_dirty_ts = self.started_ts
+        self._limit_reached = False
         self.log.text_block(self._header_lines(topics))
         if self.resumed:
             self._on_resume()
@@ -655,6 +685,13 @@ class ControlPlane:
         now = time.time()
         lease = float(self.policies['lease_seconds'])
         with self.lock:
+            if self._resume_all and self.state.get('stop_requested'):
+                self.state['stop_requested'] = False
+                self.state['finished_at'] = None
+                if self.state['status'] == 'completed':
+                    self.state['status'] = 'running'
+            if self.state.get('limit_reached') and not self._run_limit(now):
+                self.state['limit_reached'] = False
             if self.state['status'] != 'completed':
                 self.state['status'] = 'running'
             for worker in self.state['workers'].values():
@@ -665,6 +702,11 @@ class ControlPlane:
                     task['state'] = TaskState.CANCELLED
                     task['state_reason'] = 'platform is disabled in pipeline.json (enable it and click Retry failed)'
                     continue
+                if task['state'] not in TERMINAL_STATES:
+                    m_params = self.manifests[task['platform']].get('params') or {}
+                    t_params = task.setdefault('params', {})
+                    if not t_params.get('date_from') and not t_params.get('date_to') and m_params.get('date_from'):
+                        t_params.update({k: m_params[k] for k in ('date_from', 'date_to', 'days') if k in m_params})
                 if task['state'] == TaskState.RUNNING:
                     task['lease_expires'] = now + lease + 30   # time for surviving workers to reconnect
                     running += 1
@@ -1641,12 +1683,35 @@ class ControlPlane:
             self.state.update(youtube_rows=youtube, relevant_comments=relevant)
             self.store.mark_dirty()
 
+    def _active_seconds(self, now=None):
+        now = time.time() if now is None else now
+        base = float(self.state.get('active_seconds') or 0.0)
+        last = getattr(self, '_active_checkpoint_ts', None)
+        if last is None:
+            last = self.state.get('created_ts', now)
+        return base + max(0.0, now - last)
+
+    def _advance_active_seconds(self, now, *, cap_sleep=False, flush_interval=5.0):
+        last = getattr(self, '_active_checkpoint_ts', None)
+        if last is None:
+            return
+        delta = max(0.0, now - last)
+        if cap_sleep and delta > 60.0:
+            # Machine slept while the process stayed alive; do not count suspended hours as active runtime.
+            delta = 1.0
+        if delta:
+            self.state['active_seconds'] = float(self.state.get('active_seconds') or 0.0) + delta
+        self._active_checkpoint_ts = now
+        if flush_interval <= 0 or now - getattr(self, '_active_dirty_ts', 0.0) >= flush_interval:
+            self.store.mark_dirty()
+            self._active_dirty_ts = now
+
     def _run_limit(self, now):
-        """Check the original run clock, including time away between resumes."""
+        """Check cumulative active runtime across resumes (excluding stopped/offline gaps), plus row/idle caps."""
         started = self.state['created_ts']
         runtime = self.policies.get('max_runtime_minutes', 1440)
-        if now - started >= runtime * 60:
-            return f'Run reached its {runtime}-minute collection limit'
+        if runtime and self._active_seconds(now) >= runtime * 60:
+            return f'Run reached its {runtime}-minute active collection limit'
         rows = (self.state['merge'].get('rows') or 0) + self.state.get('youtube_rows', 0)
         maximum = self.policies.get('max_comments', 0)
         if maximum and rows >= maximum:
@@ -1663,8 +1728,12 @@ class ControlPlane:
         now = time.time()
         self._check_dashboard_closed(now)
         with self.lock:
+            self._advance_active_seconds(now, cap_sleep=True)
             reason = self._run_limit(now)
             if reason and not self.exit_requested.is_set():
+                self._limit_reached = True
+                self.state['limit_reached'] = True
+                self.store.mark_dirty()
                 self.exit_reason = reason
                 self.exit_requested.set()
                 self.log.emit(reason, kind='run')
@@ -1779,7 +1848,11 @@ class ControlPlane:
         self.log.emit('Final merge of everything collected so far', component='merger', kind='merge', level='warning')
         self.run_merge()
         with self.lock:
-            if self.state['status'] == 'running':
+            self._advance_active_seconds(time.time(), flush_interval=0.0)
+            if getattr(self, '_limit_reached', False):
+                self.state['status'] = 'completed'
+                self.state['finished_at'] = utc_now_iso()
+            elif self.state['status'] == 'running':
                 self.state['status'] = 'stopped'
         self.write_report()
         self.store.close()
@@ -1864,6 +1937,7 @@ class ControlPlane:
                 'server_time': now,
                 'run': {'run_id': self.run_id, 'name': state.get('name'), 'status': state['status'],
                         'created_at': state['created_at'], 'created_ts': state.get('created_ts'),
+                        'active_seconds': round(self._active_seconds(now), 1),
                         'finished_at': state.get('finished_at'), 'topics': state['topics'], 'version': __version__,
                         'topic_parents': dict(state.get('topic_parents') or {}),
                         'keywords': {topic: list(words) for topic, words in (state.get('keywords') or {}).items()},

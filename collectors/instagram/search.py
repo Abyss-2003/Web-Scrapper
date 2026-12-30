@@ -13,7 +13,7 @@ from playwright.sync_api import Error as PlaywrightError
 
 from collectors.common.logs import log_exception
 from collectors.common.runtime import StopRequested
-from collectors.common.textutil import iso_to_utc
+from collectors.common.textutil import condense_topic, iso_to_utc
 from collectors.instagram import posts as records
 from collectors.instagram.api import InstagramBlockedError
 from collectors.instagram.session import LoginError
@@ -88,7 +88,9 @@ class PostSearch:
 
         attempts = self._attempts(query)
         responses = scrolls = 0
-        result = None
+        merged_posts = {}
+        last_query = query
+        window = self.settings.window
         for index, (mode, text) in enumerate(attempts, 1):
             if index > 1:
                 self.progress.pause(random.uniform(2.5, 4.0))
@@ -97,20 +99,42 @@ class PostSearch:
             responses += result.responses
             scrolls += result.scrolls
             if result.posts:
-                self.log.info(f"Attempt {index} ({mode}: '{text}') found {len(result.posts)} posts.")
-                break
-            self.log.warning(f"Attempt {index} ({mode}: '{text}') found no posts.")
-        result.responses, result.scrolls = responses, scrolls
-        return result
+                last_query = result.query
+                for code, post in result.posts.items():
+                    if code in merged_posts:
+                        records.merge_post(merged_posts[code], post)
+                    else:
+                        merged_posts[code] = post
+                in_window = sum(1 for post in merged_posts.values() if window.contains(post.get('timestamp_unix')))
+                self.log.info(f"Attempt {index} ({mode}: '{text}') found {len(result.posts)} posts "
+                              f"({in_window} in window).")
+                if not window.limited or in_window > 0:
+                    break
+            else:
+                self.log.warning(f"Attempt {index} ({mode}: '{text}') found no posts.")
+        return SearchResult(last_query, merged_posts, responses, scrolls)
 
     @staticmethod
     def _attempts(query):
-        """Try the exact keyword first, then compact keyword and hashtag fallbacks."""
+        """Try the exact keyword first, then compact/hashtag fallbacks, plus condensed terms for long topics."""
+        attempts = []
+        seen = set()
+
+        def add(mode, text):
+            if text and (mode, text.casefold()) not in seen:
+                seen.add((mode, text.casefold()))
+                attempts.append((mode, text))
+
         compact = without_spaces(query)
-        attempts = [('keyword', query)]
-        if compact != query:
-            attempts.append(('keyword', compact))
-        attempts.append(('tag', compact))
+        add('keyword', query)
+        add('keyword', compact)
+        add('tag', compact)
+        short = condense_topic(query, max_words=4)
+        if short:
+            short_compact = without_spaces(short)
+            add('keyword', short)
+            add('keyword', short_compact)
+            add('tag', short_compact)
         return attempts
 
     # ------------------------------------------------------------------ one search

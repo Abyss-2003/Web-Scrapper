@@ -99,12 +99,14 @@ class AnalysisPipeline(unittest.TestCase):
                  'emotionCommentIds': {'joy': 5}}
         self.request.side_effect = [response(search('vid')), response({'items': [video('vid')]}),
                                     response({'items': [thread(' Terrible   DECISION! ', 'बहुत अच्छा')]}),
+                                    response(search()),
                                     classification('positive', 'neutral', 'negative', 'neutral', 'positive'),
                                     response(completion(json.dumps(pulse)))]
         code, stdout, stderr = self.cli('--run', 'r1', GROQ_API_KEY='from-shell')
         self.assertEqual((code, stderr), (0, ''))
         self.assertIn('5 unique comments', stdout)
         self.assertEqual(self.request.call_args_list[0].kwargs['headers']['X-Goog-Api-Key'], 'from-file')
+        self.assertEqual(self.request.call_args_list[3].kwargs['params']['q'], 'Exam news')
         self.assertEqual(self.request.call_args.kwargs['headers']['Authorization'], 'Bearer from-shell')
         messages = self.request.call_args.kwargs['json']['messages']
         self.assertNotIn('me@example.org', str(messages))
@@ -193,7 +195,7 @@ class AnalysisPipeline(unittest.TestCase):
         self.assertEqual(results[0]['totalComments'], 0)
         self.assertIsNone(results[0]['tone'])
         params = self.request.call_args.kwargs['params']
-        self.assertEqual(params['publishedAfter'], '2025-03-31T18:30:00.000Z')
+        self.assertEqual(params['publishedAfter'], '2025-03-24T18:30:00.000Z')
         self.assertEqual(params['publishedBefore'], '2025-04-02T18:30:00.000Z')
 
     def test_youtube_saved_with_ids_used_offline_and_failed_refresh_preserves_snapshot(self):

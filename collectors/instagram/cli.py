@@ -52,6 +52,9 @@ def build_parser():
                         help="stop fetching a post's comments at this many (default 0: all of them). "
                              'Top-level comments only; replies to comments are never fetched.')
     add_window_arguments(parser)
+    parser.add_argument('--replies', action='store_true',
+                        default=os.environ.get('IG_COLLECT_REPLIES', '').strip().lower() in ('1', 'true', 'yes'),
+                        help='also fetch replies to top-level comments (up to a small per-post cap)')
     parser.add_argument('--no-comments', action='store_true', help='posts only (much faster)')
     parser.add_argument('--comments-only', action='store_true',
                         help='skip the search: fetch comments for the posts already in posts.csv')
@@ -78,7 +81,9 @@ def settings_from_args(args):
     account = credentials('instagram')
     return Settings(
         topic=topic, output_dir=Path(output_dir), scrolls=args.scrolls, comments_limit=args.comments_limit,
-        mode=args.mode, collect_comments=not args.no_comments, comments_only=args.comments_only,
+        mode=args.mode, collect_comments=not args.no_comments,
+        collect_replies=getattr(args, 'replies', False),
+        comments_only=args.comments_only,
         login_only=args.login_only, auth_file=args.auth_file or default_auth_file(),
         browser_channel=args.browser_channel, log_file=args.log_file,
         window=resolve_window(args.date_from, args.date_to, args.days),
@@ -121,7 +126,7 @@ class Run:
         else:
             log.info(f"Instagram collector | topic '{settings.topic}' | mode {settings.mode} | output '{settings.output_dir}'")
             log.info(f'Options: posts from {settings.scrolls} scrolls | dates: {settings.window.label} | comments: '
-                     f'{settings.comment_mode_label} (top-level comments only, no replies)')
+                     f'{settings.comment_mode_label} ({settings.reply_mode_label})')
         log.info('Sign-in: ' + (f'automatic as {mask_identity(settings.username)}' if settings.username
                                 else 'saved session, or by hand in the browser window'))
         code = ExitCode.FAILED
@@ -191,8 +196,10 @@ class Run:
         fetcher = None
         if settings.collect_comments:
             client = ApiClient(open_api_page(opened, log), opened.session, self.progress, log)
-            fetcher = CommentFetcher(client, store, self.progress, log, limit=settings.comments_limit,
-                                     window=settings.window)
+            kwargs = {'limit': settings.comments_limit, 'window': settings.window}
+            if settings.collect_replies:
+                kwargs['collect_replies'] = True
+            fetcher = CommentFetcher(client, store, self.progress, log, **kwargs)
         searched = None
         window = settings.window
         outside = set()   # shortcodes of posts found outside the date window

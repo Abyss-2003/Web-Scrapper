@@ -55,6 +55,8 @@ def build_parser():
     parser.add_argument('--time', dest='time_filter', choices=TIME_FILTERS, default='auto',
                         help="Reddit's time window for the search (default auto: the smallest one covering the dates)")
     add_window_arguments(parser)
+    parser.add_argument('--keep-noise', action='store_true',
+                        help='keep [deleted]/[removed] comments and AutoModerator/bot rows')
     parser.add_argument('--no-comments', action='store_true', help='posts only (much faster)')
     parser.add_argument('--comments-only', action='store_true',
                         help='skip the search: fetch comments for the posts already in posts.csv')
@@ -82,7 +84,9 @@ def settings_from_args(args):
         topic=topic, output_dir=Path(output_dir), pages=args.pages, comments_limit=args.comments_limit,
         sorts=parse_sorts(args.sort), time_filter=args.time_filter,
         window=resolve_window(args.date_from, args.date_to, args.days),
-        collect_comments=not args.no_comments, comments_only=args.comments_only,
+        collect_comments=not args.no_comments,
+        filter_noise=not getattr(args, 'keep_noise', False),
+        comments_only=args.comments_only,
         login_only=args.login_only, auth_file=args.auth_file or default_auth_file(),
         browser_channel=args.browser_channel, log_file=args.log_file,
         username=account['username'], password=account['password'])
@@ -195,6 +199,8 @@ class Run:
         client = ApiClient(opened.page, opened.session, self.progress, log)
         fetcher = (CommentFetcher(client, store, self.progress, log, limit=settings.comments_limit,
                                   window=settings.window) if settings.collect_comments else None)
+        if fetcher is not None:
+            fetcher.filter_noise = settings.filter_noise
         searched = None
         try:
             if not settings.comments_only:

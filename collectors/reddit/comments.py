@@ -37,6 +37,8 @@ RETRY_ROUNDS = 1             # extra rounds for posts whose comments failed
 RETRY_DELAY_SECONDS = 60     # wait before retry round 1; round N waits N times this
 PROGRESS_EVERY = 10          # a progress line every this many requests of one post
 REFETCH_GROWTH = (10, 0.10)  # a finished post is fetched again once it shows this many (and this share) more comments
+NOISE_BODIES = frozenset(('[deleted]', '[removed]'))
+NOISE_AUTHORS = frozenset(('automoderator', 'remindmebot', 'savevideo', 'savevideobot'))
 
 
 def comment_row(data, post, depth=0, collected_at=''):
@@ -159,13 +161,14 @@ class CommentFetcher:
     `limit` is the only setting a run chooses; the retry round and its delay are fixed (keyword args for tests)."""
 
     def __init__(self, client, store, progress, log, *, limit=0, retries=RETRY_ROUNDS, retry_delay=RETRY_DELAY_SECONDS,
-                 window=None):
+                 window=None, filter_noise=False):
         self.client = client
         self.store = store
         self.progress = progress
         self.log = log
         self.limit = max(0, limit)
         self.window = window          # comments posted outside it are left out (None: every date)
+        self.filter_noise = filter_noise
         self.retries = max(0, retries)
         self.retry_delay = max(0, retry_delay)
         self.report = FetchReport()
@@ -348,6 +351,11 @@ class CommentFetcher:
         collected_at = utc_now()
         for data, depth in comments:
             row = comment_row(data, post, depth, collected_at)
+            if self.filter_noise:
+                body = row['comment'].strip().casefold()
+                author = row['author'].strip().casefold()
+                if (not body and not row['media']) or body in NOISE_BODIES or author in NOISE_AUTHORS:
+                    continue
             if COMMENT_ID.match(row['comment_id']):
                 buffer.add(row)
             if buffer.full:

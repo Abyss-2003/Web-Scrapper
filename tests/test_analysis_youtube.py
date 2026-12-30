@@ -76,10 +76,20 @@ class YouTube(unittest.TestCase):
 
     def test_sufficient_results_skip_condensed_query(self):
         client = self.client([search('a'), {'items': [video('a')]},
-                              {'items': [thread(str(i), f'reply {i}') for i in range(75)]}])
+                              {'items': [thread(str(i), f'reply {i}') for i in range(75)]}],
+                             QUERY_TARGET=150)
         result = client.fetch('Exam Result Delhi Board update')
         self.assertEqual(len(result.comments), 150)
         self.assertEqual(result.requests, 3)
+
+    def test_default_query_target_continues_past_150_comments(self):
+        client = self.client([search('a'), {'items': [video('a')]},
+                              {'items': [thread(str(i), f'reply {i}') for i in range(75)]},
+                              search('b'), {'items': [video('b')]},
+                              {'items': [thread('extra')]}])
+        result = client.fetch('Exam Result Delhi Board update')
+        self.assertEqual(len(result.comments), 151)
+        self.assertEqual(self.params[3]['q'], 'Exam Result Delhi Board')
 
     def test_deleted_reply_thread_leaves_other_comments_and_first_version_of_edited_reply(self):
         edited = thread('edited')
@@ -123,8 +133,12 @@ class YouTube(unittest.TestCase):
         items[0]['replies']['comments'] = [comment('reply', utc_now_iso(end)), comment('old', utc_now_iso(start - 1))]
         client = self.client([search('a'), {'items': [video('a')]}, {'items': items}])
         self.assertEqual(client.fetch('Exam', TimeWindow(start, end)).comments, ['reply', 'inside', 'unknown'])
-        self.assertEqual(self.params[0]['publishedAfter'], utc_now_iso(start))
+        self.assertEqual(self.params[0]['publishedAfter'], utc_now_iso(start - 7 * 86400))
         self.assertEqual(self.params[0]['publishedBefore'], utc_now_iso(end + 1))
+
+        exact = self.client([search('a'), {'items': [video('a')]}, {'items': items}], SEARCH_LOOKBACK_DAYS=0)
+        exact.fetch('Exam', TimeWindow(start, end))
+        self.assertEqual(self.params[0]['publishedAfter'], utc_now_iso(start))
 
     def test_caps_apply_within_replies_without_fetching_unused_pages(self):
         client = self.client([search('a', 'b', 'c'), {'items': [video('a'), video('b'), video('c')]},
@@ -168,3 +182,79 @@ class YouTube(unittest.TestCase):
         result = client.fetch('Exam')
         self.assertEqual(result.comments, ['one'])
         self.assertEqual(result.warnings, ['YouTube request failed (HTTP 503)'])
+
+    def test_multi_key_rotation_recovers_from_quota_exhaustion(self):
+        self.request = Mock(side_effect=[
+            ApiError(403, reason='quotaExceeded'),
+            search('a'),
+            {'items': [video('a')]},
+            {'items': [thread('recovered')]},
+        ])
+        client = YouTubeClient({'GOOGLE_API_KEYS': 'k1, k2'}, request=self.request)
+        result = client.fetch('Exam')
+        self.assertEqual(result.comments, ['recovered'])
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(self.request.call_args_list[0].kwargs['headers']['X-Goog-Api-Key'], 'k1')
+        self.assertEqual(self.request.call_args_list[1].kwargs['headers']['X-Goog-Api-Key'], 'k2')
+
+    def test_videos_sorted_by_comment_count_and_reply_requests_capped(self):
+        videos = [video('low', count='5'), video('high', count='5000')]
+        threads = [thread('t1', 'inline1', total=5), thread('t2', 'inline2', total=5)]
+        client = self.client([
+            search('low', 'high'),
+            {'items': videos},
+            {'items': threads},
+            {'items': [comment('expanded')]},
+            {'items': [thread('from low')]},
+        ], MAX_REPLY_REQUESTS_PER_VIDEO=1)
+        result = client.fetch('Exam result')
+        self.assertEqual([p['videoId'] for p in self.params[2:] if 'videoId' in p], ['high', 'low'])
+        self.assertEqual(result.comments, ['t1', 'inline1', 'expanded', 't2', 'inline2', 'from low'])
+
+    def test_time_order_stops_paging_once_comments_fall_before_window_start(self):
+        start = 1700000000
+        page1 = {'items': [thread('old1', when=utc_now_iso(start - 10)),
+                           thread('old2', when=utc_now_iso(start - 20))],
+                 'nextPageToken': 'page2'}
+        client = self.client([search('a'), {'items': [video('a')]}, page1])
+        result = client.fetch('Exam', TimeWindow(start, 0))
+        self.assertEqual(result.comments, [])
+        self.assertEqual(self.params[2]['order'], 'time')
+        self.assertEqual(result.requests, 3)
+
+    def test_ollama_query_expansion_filtering_caching_and_fallback(self):
+        ollama_resp = {'message': {'content': '{"queries": ["Exam leak update", "completely unrelated", "परीक्षा लीक", "Exam result"]}'}}
+        self.request = Mock(side_effect=[
+            ollama_resp,
+            search('a'), {'items': [video('a', title='Exam result')]}, {'items': [thread('first')]},
+            search('b'), {'items': [video('b', title='Exam leak')]}, {'items': [thread('second')]},
+            search('c'), {'items': [video('c', title='परीक्षा लीक')]}, {'items': [thread('third')]},
+        ])
+        client = YouTubeClient({
+            'YOUTUBE_API_KEY': 'test',
+            'OLLAMA_MODEL': 'qwen2.5:3b',
+            'BHB_YOUTUBE_QUERY_VARIANTS': '4',
+        }, request=self.request)
+        result = client.fetch('Exam result')
+        self.assertEqual(result.comments, ['first', 'second', 'third'])
+        self.assertEqual(result.warnings, [])
+        self.assertEqual(self.request.call_args_list[0].args[0], 'POST')
+        self.assertIn('/api/chat', self.request.call_args_list[0].args[1])
+        searched = [c.kwargs['params']['q'] for c in self.request.call_args_list if 'params' in c.kwargs and 'q' in c.kwargs['params']]
+        self.assertEqual(searched, ['Exam result', 'Exam leak update', 'परीक्षा लीक'])
+        # Cached on client across subsequent calls; fallback works when Ollama errors.
+        self.request.side_effect = [ApiError(503), search(), search()]
+        fallback = YouTubeClient({'YOUTUBE_API_KEY': 'test', 'OLLAMA_MODEL': 'qwen2.5:3b'}, request=self.request)
+        fb_result = fallback.fetch('Exam result', related_topics=['Exam news'])
+        self.assertEqual(fb_result.warnings, [])
+        self.assertEqual(self.request.call_args_list[-1].kwargs['params']['q'], 'Exam news')
+
+    def test_known_videos_skip_search_and_allow_50_max_videos(self):
+        client = self.client([
+            {'items': [thread('fresh')]},
+        ], MAX_VIDEOS=50)
+        self.assertEqual(client.max_videos, 50)
+        result = client.fetch('Exam', known_videos=['v1'], search_videos=False)
+        self.assertEqual(result.comments, ['fresh'])
+        self.assertEqual(result.requests, 1)
+        self.assertEqual(result.video_ids, ['v1'])

@@ -23,7 +23,7 @@ from pathlib import Path
 import time
 
 from collectors.common.accounts import auth_file
-from collectors.common.textutil import collapse_spaces, strip_invisible
+from collectors.common.textutil import collapse_spaces, condense_topic, strip_invisible
 from collectors.common.window import TimeWindow
 
 SORTS = ('new', 'relevance', 'top', 'comments', 'hot')
@@ -46,11 +46,15 @@ def search_words(topic):
 
 def search_queries(topic):
     """The queries searched, in order. A topic of several words is searched as an exact phrase (precise) and as plain
-    words (also posts that use the words apart or in another order); one word is searched as is."""
+    words (also posts that use the words apart or in another order); long topics also add a condensed 4-word query."""
     words = search_words(topic)
     if not words:
         return []
-    return [f'"{words}"', words] if ' ' in words else [words]
+    queries = [f'"{words}"', words] if ' ' in words else [words]
+    short = condense_topic(words, max_words=4)
+    if short and short.casefold() != words.casefold():
+        queries.append(short)
+    return queries
 
 
 def parse_sorts(text):
@@ -88,6 +92,7 @@ class Settings:
     time_filter: str = 'auto'
     window: TimeWindow = field(default_factory=TimeWindow)   # posts and comments outside it are left out (CLI: last 2 days)
     collect_comments: bool = True
+    filter_noise: bool = True
     comments_only: bool = False     # skip the search: fetch comments for the posts already in posts.csv
     login_only: bool = False        # sign in, save the session, exit
     auth_file: Path = field(default_factory=default_auth_file)

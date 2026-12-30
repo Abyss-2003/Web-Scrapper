@@ -29,14 +29,16 @@
       "mode": "local",
       "manifest": "agents/instagram/agent.json",
       "concurrency": 1,
-      "params": {"scrolls": 12, "comments_limit": 500}
+      "params": {"scrolls": 20, "comments_limit": 1000},
+      "continuous_params": {"scrolls": 25, "comments_limit": 0}
     },
     "reddit": {
       "enabled": true,
       "mode": "local",
       "manifest": "agents/reddit/agent.json",
       "concurrency": 1,
-      "params": {"pages": 3, "comments_limit": 500, "sort": "new"}
+      "params": {"pages": 5, "comments_limit": 1500, "sort": "new,comments,top"},
+      "continuous_params": {"pages": 5, "comments_limit": 0, "sort": "new,comments,top"}
     }
   },
   "policies": {

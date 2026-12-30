@@ -158,10 +158,12 @@ def analyze_run(run_dir, state, env, *, offline=False, refresh=False, cycle=None
                 continue  # never spend quota on an untouched topic after Stop & save
             window = _window(task, state, cycle.until if cycle else merged_at)
             warnings = []
+            related = [child for child, parent in parents.items() if parent == topic]
             if cycle:
-                records, source, window = cycle.youtube_records(topic, window, warnings)
+                records, source, window = cycle.youtube_records(topic, window, warnings, related_topics=related)
             else:
-                records, source = youtube_records(Path(run_dir), topic, window, youtube, refresh, warnings)
+                records, source = youtube_records(Path(run_dir), topic, window, youtube, refresh, warnings,
+                                                  related_topics=related)
             for record in records:
                 corpus.add('youtube', record['text'])
             result = analyze_topic(topic, corpus, scorer, groq, cache, warnings, cycle=cycle,

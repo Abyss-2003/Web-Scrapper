@@ -4,8 +4,12 @@ from contextlib import contextmanager, closing
 import hashlib
 import json
 import sqlite3
+import time
 
-from pipeline.util import atomic_write_json, read_json, topic_slug, utc_now_iso
+from pipeline.util import atomic_write_json, iso_to_ts, read_json, topic_slug, utc_now_iso
+from .corpus import text_key
+
+NON_FATAL_WARNINGS = frozenset(('YouTube video or thread unavailable', 'YouTube reply thread unavailable'))
 
 
 def fingerprint(*parts):
@@ -60,7 +64,30 @@ def _read_snapshot(path, warnings):
     return {}
 
 
-def youtube_records(run_dir, topic, window, client, refresh, warnings, *, incremental=False):
+def _merge_records(new_records, saved_records, window, limit):
+    merged, ids, seen = [], set(), set()
+    for record in (*new_records, *saved_records):
+        text = record.get('text')
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if not window.contains(iso_to_ts(record.get('publishedAt'))):
+            continue
+        comment_id = record.get('commentId')
+        if isinstance(comment_id, str) and comment_id:
+            if comment_id in ids:
+                continue
+            ids.add(comment_id)
+        key = text_key(text)
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(record)
+        if len(merged) >= limit:
+            break
+    return merged
+
+
+def youtube_records(run_dir, topic, window, client, refresh, warnings, *, incremental=False, related_topics=()):
     """Reuse only the matching collection window. A failed refresh keeps the last good snapshot."""
     path = run_dir / 'raw' / 'youtube' / topic_slug(topic) / 'comments.json'
     saved = _read_snapshot(path, warnings)
@@ -74,20 +101,41 @@ def youtube_records(run_dir, topic, window, client, refresh, warnings, *, increm
     if client is None:
         warnings.extend(saved.get('warnings', []))
         return saved.get('comments', []), 'saved' if saved else 'offline'
-    limits = [client.max_videos, client.max_comments, client.per_video, client.max_seconds, client.max_requests]
+    limits = [
+        client.max_videos, client.max_comments, client.per_video, client.max_seconds, client.max_requests,
+        client.query_target, client.max_reply_requests, client.search_lookback_days, client.search_pages,
+        client.search_seconds, client.max_query_variants, client.comment_order,
+        client.ollama_url, client.ollama_model,
+    ]
     if saved and saved['limits'] != limits:
         saved = {}
     if saved and not refresh and (not client.key or saved['complete']):
         warnings.extend(saved['warnings'])
         return saved['comments'], 'saved'
-    result = client.fetch(topic, window)
+    related = list(related_topics or ())
+    known_videos = [v for v in (saved.get('videoIds') or ()) if isinstance(v, str) and v]
+    now = int(time.time())
+    search_at = saved.get('searchAt') if isinstance(saved.get('searchAt'), int) else 0
+    reuse_videos = (
+        incremental and bool(saved.get('complete')) and bool(known_videos)
+        and saved.get('relatedTopics', []) == related
+        and client.search_seconds > 0 and now - search_at < client.search_seconds
+    )
+    result = client.fetch(topic, window, related_topics=related,
+                          known_videos=known_videos if reuse_videos else (),
+                          search_videos=not reuse_videos)
     warnings.extend(result.warnings)
-    complete = all(w in ('YouTube video or thread unavailable', 'YouTube reply thread unavailable')
-                   for w in result.warnings)
-    if not complete and saved and (saved['complete'] or len(saved['comments']) >= len(result.records)):
+    complete = all(w in NON_FATAL_WARNINGS for w in result.warnings)
+    records = _merge_records(result.records, saved.get('comments', []), window, client.max_comments) if (incremental and saved) else result.records
+    if not complete and saved and (saved['complete'] or len(saved['comments']) >= len(records)):
         warnings.append('YouTube refresh incomplete. Reusing saved comments.')
         return saved['comments'], 'saved'
-    if complete or result.records:
-        atomic_write_json(path, dict(topic=topic, window=dates, limits=limits, fetchedAt=utc_now_iso(),
-                                     comments=result.records, complete=complete, warnings=result.warnings))
-    return result.records, 'fetched' if complete else 'partial'
+    if complete or records:
+        atomic_write_json(path, dict(
+            topic=topic, window=dates, limits=limits, fetchedAt=utc_now_iso(),
+            searchAt=search_at if reuse_videos else now,
+            videoIds=result.video_ids or known_videos,
+            relatedTopics=related,
+            comments=records, complete=complete, warnings=result.warnings,
+        ))
+    return records, 'fetched' if complete else 'partial'

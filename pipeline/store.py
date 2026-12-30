@@ -29,7 +29,7 @@ class RunStore:
         with self.lock:
             self.state = {
                 'version': STATE_VERSION, 'run_id': run_id, 'name': name, 'created_at': utc_now_iso(),
-                'created_ts': time.time(), 'status': 'running', 'finished_at': None, 'topics': list(topics),
+                'created_ts': time.time(), 'active_seconds': 0.0, 'status': 'running', 'finished_at': None, 'topics': list(topics),
                 'tasks': {}, 'task_order': [], 'next_task_number': 1,
                 'platforms': {name: self._platform_state() for name in platforms},
                 'workers': {}, 'incidents': {}, 'incident_order': [], 'next_incident_number': 1,

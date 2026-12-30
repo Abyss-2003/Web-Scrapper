@@ -168,3 +168,45 @@ def mask_identity(value):
         return ''
     found = _EMAIL.match(value)
     return f'{found.group(1)}***{found.group(2)}' if found else f'{value[0]}***'
+
+
+_STOP_WORDS = frozenset(
+    'a an and are as at be by for from has have he in into is it its of on or says said she that the '
+    'their them they this to was were when where which who why will with after over under about live'.split()
+)
+
+
+def _topic_words(text):
+    return ''.join(ch if ch.isalnum() or unicodedata.category(ch).startswith('M') or ch in "'-"
+                   else ' ' for ch in collapse_spaces(strip_invisible(text))).split()
+
+
+def condense_topic(topic, max_words=4):
+    """Return a concise search query when `topic` has more than `max_words` meaningful terms, else ''."""
+    meaningful = [w for w in _topic_words(topic) if len(w) > 1 and w.casefold() not in _STOP_WORDS]
+    if len(meaningful) <= max_words:
+        return ''
+    entities = [w for w in meaningful if w[0].isupper()]
+    chosen = entities if len(entities) >= min(3, max_words) else meaningful
+    if len(chosen) > max_words and max_words >= 4:
+        # Headlines often put the event first and key person/subject at the end.
+        half = max_words // 2
+        chosen = chosen[:half] + chosen[-(max_words - half):]
+    return ' '.join(chosen[:max_words])
+
+
+def is_mention_only(text):
+    """True when non-empty text contains @mentions and no other words (common Instagram tag spam)."""
+    tokens = str(text or '').split()
+    if not tokens:
+        return False
+    saw_mention = False
+    for token in tokens:
+        stripped = token.strip('.,!?:;()[]{}"\'')
+        if not stripped:
+            continue
+        if stripped.startswith('@') and len(stripped) > 1:
+            saw_mention = True
+            continue
+        return False
+    return saw_mention

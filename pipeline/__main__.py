@@ -70,8 +70,10 @@ def apply_continuous_params(manifests, explicit=None):
     return manifests
 
 
-def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
-    from pipeline.controlplane import ControlPlane
+def _run_one_up(args, config_file=None, extra_overrides=None, *, agent=None, resume_all=False):
+    from datetime import datetime, timedelta
+    from collectors.common.window import IST
+    from pipeline.controlplane import ControlPlane, find_run
     from pipeline.server import DashboardServer
     overrides = dict(extra_overrides or {})
     # Server / container runs (Google Cloud Run, Docker): settings from the environment, so one pipeline.json serves
@@ -87,7 +89,7 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
         server['port'] = args.port
     if server:
         overrides['server'] = server
-    if getattr(args, 'exit_when_done', False):
+    if getattr(args, 'exit_when_done', False) or resume_all:
         overrides.setdefault('policies', {})['exit_when_done'] = True
     if getattr(args, 'no_related', False):
         overrides.setdefault('related_topics', {})['auto_add'] = False
@@ -127,13 +129,32 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
     if config['policies'].get('continuous'):
         apply_continuous_params(manifests, explicit)
     window = dict(config.get('window') or {})
+    explicit_window = any(getattr(args, attr, None) is not None for attr in ('date_from', 'date_to', 'days'))
     for key, value in (('from', getattr(args, 'date_from', None)), ('to', getattr(args, 'date_to', None)),
                        ('days', getattr(args, 'days', None))):
         if value is not None:
             window[key] = value
+    if args.resume and not explicit_window:
+        data_dir = Path(config['data_dir'])
+        data_dir = (data_dir if data_dir.is_absolute() else Path(config['_root']) / data_dir).resolve()
+        try:
+            saved_state = read_json(find_run(data_dir, args.resume) / 'state.json') or {}
+        except ValueError:
+            saved_state = {}
+        if isinstance(saved_state.get('window'), dict):
+            window = dict(saved_state['window'])
+        elif saved_state.get('created_ts'):
+            _, base_resolved = window_params(window)
+            days_val = int(window.get('days') or 2) if str(window.get('days') or '').strip() != '0' else 0
+            if base_resolved.start and days_val > 0:
+                orig_start = datetime.fromtimestamp(float(saved_state['created_ts']), IST) - timedelta(days=days_val)
+                window = {'from': orig_start.replace(microsecond=0).isoformat(), 'to': '', 'days': ''}
     dates, resolved = window_params(window)
     for manifest in manifests.values():
         manifest['params'] = {**manifest['params'], **dates}
+    saved_window = ({'from': resolved.start_iso, 'to': '', 'days': ''}
+                    if (not resolved.explicit and resolved.start)
+                    else {'from': dates['date_from'], 'to': dates['date_to'], 'days': dates['days'] if not (dates['date_from'] or dates['date_to']) else ''})
     topics = list(args.topics or [])
     if getattr(args, 'topics_file', None):
         topics += load_topics_file(args.topics_file)
@@ -141,7 +162,12 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
     if not args.resume and not topics:
         raise ConfigError('No topics: put them in pipeline.json ("topics"), pass --topics "first topic" "second", '
                           'or --topics-file topics.txt.')
-    cp = ControlPlane(config, manifests, topics=topics, resume=args.resume, run_name=getattr(args, 'name', None))
+    cp_kwargs = {'topics': topics, 'resume': args.resume, 'run_name': getattr(args, 'name', None)}
+    if resume_all:
+        cp_kwargs['resume_all'] = True
+    if not args.resume:
+        cp_kwargs['window'] = saved_window
+    cp = ControlPlane(config, manifests, **cp_kwargs)
     analysis = None
     if config['analysis']['enabled']:
         from pipeline.analysis.incremental import IncrementalAnalysis
@@ -171,7 +197,7 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
     live = config['policies'].get('live_merge_seconds') or 0
     print(f' Unified   : {cp.run_dir / "unified" / "comments_all.csv"}'
           + (f' (updated every {live:g} s while collecting)' if live else ''))
-    print(f' Collection limit: {cp.policies.get("max_runtime_minutes", 1440)} minutes from run creation.')
+    print(f' Collection limit: {cp.policies.get("max_runtime_minutes", 1440)} minutes of active run time.')
     if cp.policies.get('continuous'):
         print(' Mode      : continuous. Each topic is collected again and again for new posts and comments '
               f'(rest {human_duration(cp.policies.get("continuous_pause_seconds", 300))} between passes) until a run limit is reached or you '
@@ -201,7 +227,11 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
     print('=' * 78 + '\n', flush=True)
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(httpd.url)).start()
+    interrupted = False
+
     def _on_sigterm(signum, frame):   # Cloud Run, Docker and systemd stop a program with SIGTERM
+        nonlocal interrupted
+        interrupted = True
         if agent:
             agent.quit = True
         cp.exit_reason = 'Stop signal (SIGTERM) received'
@@ -216,6 +246,7 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
                 print(f'\n{cp.exit_reason or "Exit requested"}: stopping collectors cleanly (up to ~30 s)...', flush=True)
                 break
     except KeyboardInterrupt:
+        interrupted = True
         if agent:
             agent.quit = True
         print('\nCtrl+C received: stopping collectors cleanly (up to ~30 s)...', flush=True)
@@ -224,13 +255,41 @@ def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
             analysis.stop()
         cp.shutdown()
         httpd.stop()
-        if agent and previous_signal is not None:
+        if previous_signal is not None:
             signal.signal(signal.SIGTERM, previous_signal)
     if analysis:
         if agent and not agent.cancelled.is_set():
             print('Collection ended. Finishing analysis and backend sync. Keep the agent running.', flush=True)
-        return analysis.finish()
-    return 0
+        return analysis.finish(), interrupted
+    return 0, interrupted
+
+
+def cmd_up(args, config_file=None, extra_overrides=None, *, agent=None):
+    if getattr(args, 'resume_all', False):
+        from pipeline.controlplane import find_stopped_runs
+        overrides = dict(extra_overrides or {})
+        if os.environ.get('PIPELINE_DATA_DIR'):
+            overrides['data_dir'] = os.environ['PIPELINE_DATA_DIR']
+        config = load_pipeline_config(_config_path(config_file or args.config), overrides)
+        data_dir = Path(config['data_dir'])
+        data_dir = (data_dir if data_dir.is_absolute() else Path(config['_root']) / data_dir).resolve()
+        runs = find_stopped_runs(data_dir)
+        if not runs:
+            print(f'No stopped runs found in {data_dir / "runs"}.')
+            return 0
+        print(f'Resuming {len(runs)} stopped run(s): {", ".join(runs)}', flush=True)
+        for index, run_id in enumerate(runs):
+            run_args = argparse.Namespace(**vars(args))
+            run_args.resume = run_id
+            run_args.resume_all = False
+            run_args.no_browser = args.no_browser or index > 0
+            code, interrupted = _run_one_up(run_args, config_file=config_file,
+                                            extra_overrides=extra_overrides, agent=agent, resume_all=True)
+            if interrupted or code:
+                return code
+        return 0
+    code, _ = _run_one_up(args, config_file=config_file, extra_overrides=extra_overrides, agent=agent)
+    return code
 
 
 def cmd_demo(args):
@@ -612,7 +671,10 @@ def build_parser():
     up.add_argument('--config', default='pipeline.json')
     up.add_argument('--topics', nargs='+', help='topics to collect (default: "topics" in pipeline.json)')
     up.add_argument('--topics-file', metavar='FILE', help='more topics from a UTF-8 text file, one per line')
-    up.add_argument('--resume', nargs='?', const='latest', help='continue a run (default: the latest)')
+    resume_group = up.add_mutually_exclusive_group()
+    resume_group.add_argument('--resume', nargs='?', const='latest', help='continue a run (default: the latest)')
+    resume_group.add_argument('--resume-all', action='store_true',
+                              help='resume all stopped or interrupted runs sequentially')
     up.add_argument('--name', help='label for the run folder')
     up.add_argument('--only', nargs='+', help='run only these platforms, e.g. --only x reddit')
     up.add_argument('--param', action='append', metavar='PLATFORM.KEY=VALUE',

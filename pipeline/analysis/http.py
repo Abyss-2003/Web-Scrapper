@@ -12,8 +12,10 @@ class ApiError(Exception):
 
 
 def request_json(method, url, **kwargs):
+    kwargs.setdefault('allow_redirects', False)
+    kwargs.setdefault('timeout', (5, 45))
     try:
-        response = requests.request(method, url, allow_redirects=False, timeout=(5, 45), **kwargs)
+        response = requests.request(method, url, **kwargs)
     except (requests.RequestException, UnicodeError):
         raise ApiError() from None
     try:

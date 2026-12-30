@@ -332,6 +332,77 @@ class FetcherTests(unittest.TestCase):
         report, _ = self.fetch(instagram, [post('AAAAAAAAAAA', 11), post('BBBBBBBBBBB', 22)], retries=0)
         self.assertEqual((report.incomplete, report.finished), (['AAAAAAAAAAA'], ['BBBBBBBBBBB']))
 
+    def test_mention_only_spam_is_skipped_before_limit_and_does_not_end_paging(self):
+        spam = [comment(f's{i}', f'@friend{i} @other{i}') for i in range(5)]
+        instagram = FakeInstagram({
+            '11': {'': page(spam, next_min='p2'), 'p2': page(spam, next_min='p3'),
+                   'p3': page(spam, next_min='p4'), 'p4': page([comment('real1', 'Real opinion!')])}
+        })
+        report, _ = self.fetch(instagram, [post('AAAAAAAAAAA', 11)], limit=1)
+        self.assertEqual(report.finished, ['AAAAAAAAAAA'])
+        self.assertEqual(self.saved_ids(), ['real1'])
+
+    def test_grown_finished_post_is_refetched_for_new_comments(self):
+        instagram = FakeInstagram({'11': {'': page([comment('c1', 'initial')])}})
+        self.fetch(instagram, [post('AAAAAAAAAAA', 11, comments=5)])
+        instagram = FakeInstagram({'11': {'': page([comment('c2', 'new comment'), comment('c1', 'initial')])}})
+        report, _ = self.fetch(instagram, [post('AAAAAAAAAAA', 11, comments=20)])
+        self.assertEqual((report.finished, report.new_comments, sorted(self.saved_ids())),
+                         (['AAAAAAAAAAA'], 1, ['c1', 'c2']))
+
+    def test_collect_replies_fetches_child_comments_up_to_cap(self):
+        from collectors.instagram import api as ig_api
+        top = page([comment('c1', 'top 1', replies=2), comment('c2', 'top 2', replies=1)])
+        replies = {'status': 200, 'data': {'status': 'ok', 'child_comments': [
+            {'pk': 'r1', 'text': 'reply 1', 'created_at_utc': 1795700010, 'user': {'username': 'u2', 'pk': '2'}}
+        ]}}
+        calls = []
+
+        def fake_many(page_obj, urls, *args, **kwargs):
+            calls.extend(urls)
+            out = []
+            for url in urls:
+                if 'child_comments' in url:
+                    out.append(replies if 'c1' in url else failure(404, 'not found'))
+                else:
+                    out.append(top)
+            return out
+
+        client, patcher = fake_client(FakeInstagram(), self.progress, log=self.log, session=self.session)
+        fetcher = CommentFetcher(client, self.store, self.progress, self.log, collect_replies=True,
+                                 max_reply_requests=2)
+        with patcher, mock.patch.object(ig_api, 'fetch_json_many', side_effect=fake_many):
+            report = fetcher.fetch([post('AAAAAAAAAAA', 11)])
+        self.assertEqual(report.finished, ['AAAAAAAAAAA'])
+        self.assertEqual(sorted(self.saved_ids()), ['c1', 'c2', 'r1'])
+        self.assertEqual(sum('child_comments' in u for u in calls), 2)
+
+    def test_instagram_long_headline_attempts_and_window_continuation(self):
+        from collectors.common.window import TimeWindow
+        from collectors.instagram.search import PostSearch, SearchResult
+        from collectors.instagram.settings import Settings
+        attempts = PostSearch._attempts(
+            "Winter Session of Parliament Day 5 LIVE: Govt labels people 'dimagi Naxal', says Rahul Gandhi"
+        )
+        self.assertEqual(attempts[0], ('keyword', "Winter Session of Parliament Day 5 LIVE: Govt labels people 'dimagi Naxal', says Rahul Gandhi"))
+        self.assertTrue(any(mode == 'keyword' and len(text.split()) <= 4 for mode, text in attempts[1:]))
+        self.assertTrue(any(mode == 'tag' and len(text) < 40 for mode, text in attempts))
+
+        old_post = post('OLDPOST1111', 11)
+        old_post['timestamp_unix'] = 1500000000
+        fresh_post = post('FRESHPOST11', 22)
+        fresh_post['timestamp_unix'] = 1800000000
+        searcher = PostSearch(None, None, FakeSession(), Settings('neet leak', Path('o'), window=TimeWindow(1799000000, 0)),
+                              self.progress, self.log)
+        results = [
+            SearchResult('neet leak', {'OLDPOST1111': old_post}, 1, 1),
+            SearchResult('neetleak', {}, 0, 0),
+            SearchResult('neetleak', {'FRESHPOST11': fresh_post}, 1, 1),
+        ]
+        with mock.patch.object(searcher, '_search', side_effect=results):
+            combined = searcher.run('neet leak')
+        self.assertEqual(sorted(combined.posts), ['FRESHPOST11', 'OLDPOST1111'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -45,6 +45,7 @@ class Settings:
     comments_limit: int = 0         # most comments per post; 0: every comment Instagram shows
     mode: str = 'keyword'
     collect_comments: bool = True
+    collect_replies: bool = False
     comments_only: bool = False     # skip the search: fetch comments for the posts already in posts.csv
     login_only: bool = False        # sign in, save the session, exit
     auth_file: Path = field(default_factory=default_auth_file)
@@ -83,3 +84,7 @@ class Settings:
         if not self.collect_comments:
             return 'off'
         return f'up to {self.comments_limit:,} per post' if self.comments_limit else 'all of them'
+
+    @property
+    def reply_mode_label(self):
+        return 'top-level + replies' if self.collect_replies else 'top-level comments only, no replies'

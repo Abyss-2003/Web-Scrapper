@@ -17,7 +17,7 @@ from collectors.common.logs import log_exception
 from collectors.common.pacing import AdaptivePacer
 from collectors.common.state import utc_now
 from collectors.common.store import RowBuffer
-from collectors.common.textutil import format_duration, one_line, to_int, unix_to_utc
+from collectors.common.textutil import format_duration, is_mention_only, one_line, to_int, unix_to_utc
 from collectors.instagram import api
 from collectors.instagram.api import InstagramBlockedError
 from collectors.instagram.posts import media_id_of, shows_no_comments
@@ -38,6 +38,20 @@ MAX_ERRORS = 4         # failed requests in a row before a post is given up for 
 MAX_EMPTY_PAGES = 3    # pages in a row without a new comment before a post counts as finished
 PROGRESS_EVERY = 10    # a progress line every this many pages of one post
 SIGN_IN_RETRIES = 2    # sign-in checks per round of parallel fetching
+REFETCH_GROWTH = (10, 0.10)  # a finished post is fetched again once it shows this many (and this share) more comments
+MAX_REPLY_REQUESTS_PER_POST = 5
+
+
+def should_refetch(post, details):
+    """A finished post is worth fetching again when it now shows clearly more comments than when it finished."""
+    if not details or details.get('status') != 'done':
+        return False
+    before = to_int(details.get('post_shows'))
+    if before <= 0:
+        return False
+    now = to_int(post.get('comments'))
+    minimum, share = REFETCH_GROWTH
+    return now - before >= max(minimum, before * share)
 
 
 
@@ -84,7 +98,7 @@ def CommentBuffer(shortcode, limit, save, window=None):
 class CommentStream:
     """One post's place in its top-level comment pages, so several posts can be paged in parallel."""
 
-    def __init__(self, post, label, buffer):
+    def __init__(self, post, label, buffer, *, collect_replies=False, max_reply_requests=MAX_REPLY_REQUESTS_PER_POST):
         self.post = post
         self.code = post['shortcode']
         self.label = label
@@ -96,8 +110,16 @@ class CommentStream:
         self.empty_pages = 0
         self.saved = 0
         self.started = None
+        self.collect_replies = collect_replies
+        self.max_reply_requests = max(0, max_reply_requests)
+        self.reply_requests = 0
+        self.reply_queue = deque()   # (parent_comment_id, next_query, used_cursors)
+        self.current_reply = None
 
     def url(self):
+        if self.current_reply is not None:
+            parent_id, query, _ = self.current_reply
+            return api.replies_url(self.media_id, parent_id, query)
         return api.comments_url(self.media_id, self.query)
 
     def advance(self, data, collected_at=''):
@@ -105,24 +127,49 @@ class CommentStream:
         self.errors = 0
         if data.get('comments_disabled'):
             return True
-        added, left_out = 0, self.buffer.left_out
-        for comment in data.get('comments') or []:
-            if self.buffer.add(comment_row(comment, self.code, self.media_id, collected_at=collected_at)):
+        is_reply_page = self.current_reply is not None
+        parent_id = self.current_reply[0] if is_reply_page else ''
+        items = (data.get('child_comments') or data.get('comments') or []) if is_reply_page else (data.get('comments') or [])
+        added, left_out, filtered = 0, self.buffer.left_out, 0
+        for comment in items:
+            row = comment_row(comment, self.code, self.media_id, parent_id=parent_id, collected_at=collected_at)
+            if is_mention_only(row.get('text')):
+                filtered += 1
+                continue
+            if self.buffer.add(row):
                 added += 1
+                if (self.collect_replies and not is_reply_page and row['comment_id'] and row['reply_count'] > 0
+                        and self.reply_requests + len(self.reply_queue) < self.max_reply_requests):
+                    self.reply_queue.append((row['comment_id'], '', set()))
             elif self.buffer.full:
                 break
-        added += self.buffer.left_out - left_out   # new comments outside the dates: the pages are not empty
+        added += (self.buffer.left_out - left_out) + filtered
         self.buffer.page_done()
         if self.buffer.full:
             return True
-        # A page can come back empty while later pages still hold comments (Instagram filters some), so only
-        # several empty pages in a row end the post. A repeated cursor ends it at once.
-        self.empty_pages = 0 if added else self.empty_pages + 1
-        query = next_page_query(data, self.used_cursors)
-        if query is None or self.empty_pages >= MAX_EMPTY_PAGES:
-            return True
-        self.query = query
-        return False
+        if is_reply_page:
+            _, _, used = self.current_reply
+            reply_query = next_page_query(data, used, keys=(('next_max_id', 'max_id'), ('next_min_id', 'min_id')))
+            if reply_query and self.reply_requests < self.max_reply_requests:
+                self.current_reply = (parent_id, reply_query, used)
+                self.reply_requests += 1
+                return False
+            self.current_reply = None
+        else:
+            # A page can come back empty while later pages still hold comments (Instagram filters some), so only
+            # several empty pages in a row end the post. A repeated cursor ends it at once.
+            self.empty_pages = 0 if added else self.empty_pages + 1
+            query = next_page_query(data, self.used_cursors)
+            if query is not None and self.empty_pages < MAX_EMPTY_PAGES:
+                self.query = query
+                return False
+            self.query = None
+        if self.reply_queue and self.reply_requests < self.max_reply_requests:
+            next_parent, next_query, used = self.reply_queue.popleft()
+            self.current_reply = (next_parent, next_query, used)
+            self.reply_requests += 1
+            return False
+        return self.query is None and self.current_reply is None
 
 
 @dataclass
@@ -149,13 +196,16 @@ class CommentFetcher:
                            rounds; posts handled during the search are left alone"""
 
     def __init__(self, client, store, progress, log, *, limit=0, workers=PARALLEL_POSTS, retries=RETRY_ROUNDS,
-                 retry_delay=RETRY_DELAY_SECONDS, pacer=None, window=None):
+                 retry_delay=RETRY_DELAY_SECONDS, pacer=None, window=None, collect_replies=False,
+                 max_reply_requests=MAX_REPLY_REQUESTS_PER_POST):
         self.client = client
         self.store = store
         self.progress = progress
         self.log = log
         self.limit = max(0, limit)
         self.window = window          # comments posted outside it are left out (None: every date)
+        self.collect_replies = collect_replies
+        self.max_reply_requests = max_reply_requests
         self.workers = max(1, workers)
         self.retries = max(0, retries)
         self.retry_delay = max(0, retry_delay)
@@ -171,12 +221,18 @@ class CommentFetcher:
     def _handled_this_run(self, shortcode):
         return shortcode in self.report.finished or shortcode in self.report.unavailable
 
+    def _needs_fetch(self, post):
+        code = post['shortcode']
+        if not self.store.is_finished(code):
+            return True
+        return should_refetch(post, self.store.details(code))
+
     # ------------------------------------------------------------------ right after the search found them
     def fetch_now(self, posts):
         """The comments of posts the search just found, at once and in one round (no retry rounds: a post that does
         not finish is left for fetch() at the end of the run). Returns how many posts finished."""
         pending = [post for post in posts if not self._handled_this_run(post['shortcode'])
-                   and not self.store.is_finished(post['shortcode']) and not shows_no_comments(post)]
+                   and self._needs_fetch(post) and not shows_no_comments(post)]
         if not pending:
             return 0
         self.quiet = True
@@ -194,7 +250,7 @@ class CommentFetcher:
         for post in posts:
             if self._handled_this_run(post['shortcode']):
                 continue
-            if self.store.is_finished(post['shortcode']):
+            if self.store.is_finished(post['shortcode']) and not should_refetch(post, self.store.details(post['shortcode'])):
                 report.already_done += 1
             elif shows_no_comments(post):
                 report.zero_comments += 1
@@ -296,7 +352,9 @@ class CommentFetcher:
         A finished post's slot is refilled at once. Returns the posts that could not be finished."""
         queue = deque()
         for index, post in enumerate(posts, 1):
-            stream = CommentStream(post, f'{prefix}[{index}/{len(posts)}]', None)
+            stream = CommentStream(post, f'{prefix}[{index}/{len(posts)}]', None,
+                                   collect_replies=self.collect_replies,
+                                   max_reply_requests=self.max_reply_requests)
             stream.buffer = self._buffer(post, stream)
             queue.append(stream)
         active, failed = [], []
@@ -348,6 +406,17 @@ class CommentFetcher:
                 elif kind == api.BLOCKED:
                     raise InstagramBlockedError(message)
                 elif kind == api.GONE and not stream.query:
+                    if stream.current_reply is not None:
+                        # A deleted/hidden reply thread shouldn't fail the whole post; move to next reply/finish.
+                        stream.current_reply = None
+                        if stream.reply_queue and stream.reply_requests < stream.max_reply_requests:
+                            next_parent, next_query, used = stream.reply_queue.popleft()
+                            stream.current_reply = (next_parent, next_query, used)
+                            stream.reply_requests += 1
+                            still_active.append(stream)
+                        else:
+                            close(stream, True)
+                        continue
                     # 400/404 on the first page: the post is deleted or not visible. Never retried.
                     self._unavailable(stream.post, f'HTTP {answer.get("status")}{": " + message if message else ""}')
                 elif kind == api.GONE:

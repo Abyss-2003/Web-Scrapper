@@ -41,6 +41,12 @@ def comments_url(media_id, query=''):
     return f'{url}&{query}' if query else url
 
 
+def replies_url(media_id, comment_id, query=''):
+    """Replies to one top-level comment."""
+    url = f'/api/v1/media/{media_id}/comments/{comment_id}/child_comments/?'
+    return f'{url}{query}' if query else url.rstrip('?')
+
+
 def classify(result):
     """One answer -> (kind, short message for the log). `result` is {"status", "data", "error"?}."""
     status = result.get('status') or 0

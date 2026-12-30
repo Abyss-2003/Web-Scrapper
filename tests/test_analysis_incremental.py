@@ -319,3 +319,36 @@ class Live(unittest.TestCase):
             path.write_text(json.dumps({'analysis': analysis, 'platforms': {'x': {}}}), encoding='utf-8')
             with self.assertRaises(ConfigError):
                 load_pipeline_config(path)
+
+    def test_incremental_youtube_reuses_discovered_videos_between_searches(self):
+        self.merge(1)
+        self.worker._next.update(classification=5000, summary=5000)
+        self.worker._youtube.search_seconds = 1800
+        self.request.side_effect = [
+            response(search('a')),
+            response({'items': [video('a')]}),
+            response({'items': [thread('initial yt')]}),
+            response({'items': [thread('newer yt')]}),
+            response(search('a', 'b')),
+            response({'items': [video('a'), video('b')]}),
+            response({'items': [thread('newer yt')]}),
+            response({'items': [thread('from b')]}),
+        ]
+        fake_now = [1000]
+        with patch('pipeline.analysis.storage.time.time', side_effect=lambda: fake_now[0]):
+            first = self.tick(1)
+            self.assertEqual(first['platformCounts'], {'x': 1, 'youtube': 1})
+            # At 901s (< 1800s search_seconds), YouTube polls commentThreads directly without search.list.
+            fake_now[0] = 1900
+            second = self.tick(901)
+            self.assertEqual(second['platformCounts'], {'x': 1, 'youtube': 2})
+            # At 1801s (elapsed >= 1800s), search.list runs again and discovers video 'b'.
+            fake_now[0] = 2900
+            third = self.tick(1801)
+            self.assertEqual(third['platformCounts'], {'x': 1, 'youtube': 3})
+        urls = [c.args[1] for c in self.request.call_args_list]
+        self.assertEqual([u.rsplit('/', 1)[-1] for u in urls], [
+            'search', 'videos', 'commentThreads',
+            'commentThreads',
+            'search', 'videos', 'commentThreads', 'commentThreads',
+        ])

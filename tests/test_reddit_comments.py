@@ -363,6 +363,29 @@ class FetcherTests(unittest.TestCase):
         stage = [event for event in self.reporter.events if event[0] == 'stage']
         self.assertEqual(stage[-1], ('stage', 'comments', 2))
 
+    def test_filter_noise_skips_deleted_and_bots_but_keeps_human_replies(self):
+        self.reddit.on(('comments', 'p1'), comment_page(post_child('p1', comments=5), [
+            comment('bot1', author='AutoModerator', body='Please read rules'),
+            comment('del1', author='[deleted]', body='[deleted]',
+                    replies=[comment('hum1', parent='t1_del1', author='alice', body='Real reply')]),
+            comment('rem1', author='[deleted]', body='[removed]'),
+            comment('hum2', author='bob', body='Another real comment'),
+        ]))
+        with serve(self.reddit):
+            fetcher = self.fetcher(limit=2)
+            fetcher.filter_noise = True
+            report = fetcher.fetch([self.post])
+        self.assertEqual(report.finished, ['p1'])
+        self.assertEqual(sorted(self.saved()), ['hum1', 'hum2'])
+
+    def test_long_headline_adds_condensed_reddit_query(self):
+        from collectors.reddit.settings import search_queries
+        queries = search_queries(
+            "Winter Session of Parliament Day 5 LIVE: Govt labels people 'dimagi Naxal', says Rahul Gandhi"
+        )
+        self.assertEqual(len(queries), 3)
+        self.assertEqual(queries[2], 'Winter Session Rahul Gandhi')
+
 
 if __name__ == '__main__':
     unittest.main()
