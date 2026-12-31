@@ -1,12 +1,13 @@
-"""Related topics: finding them in collected rows (pipeline/related.py), adding the best to a run by themselves
-(ControlPlane.find_related), and the merger's parent_topic column and <kind>_with_related.csv files."""
+"""Related topics: Ollama-generated search queries, ControlPlane.find_related, and merger parent_topic/family CSVs."""
 
 import csv
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
+from pipeline.analysis.http import ApiError
 from pipeline.config import load_all_manifests, load_manifest, load_pipeline_config
 from pipeline.contract import UNIFIED_COMMENT_COLUMNS
 from pipeline.controlplane import ControlPlane
@@ -17,6 +18,7 @@ from tests.test_end_to_end import Harness, free_port
 
 ROOT = Path(__file__).resolve().parent.parent
 TOPIC = 'dhoni ipl retirement'
+HEADLINE = "Winter Session of Parliament Day 5 LIVE: Govt labels people 'dimagi Naxal' when they refuse to give up land, says Rahul Gandhi"
 
 
 def row(text, tags=()):
@@ -29,74 +31,63 @@ def dhoni_rows():
     rows += [row('Dhoni IPL retirement confirmed?')] * 30
     rows += [row('Dhoni retirement is near, end of an era')] * 25
     rows += [row('Thala Dhoni forever, and Dhoni CSK always')] * 40
-    rows += [row('MS Dhoni retirement talk again')] * 20
     rows += [row('#DhoniCSK #Dhoni what a player')] * 30
-    rows += [row('so sad, a legend')] * 300                     # comments that never name him
-    rows += [row('Kohli scored a century in IPL')] * 50         # another subject
     return rows
 
 
 class FinderTests(unittest.TestCase):
-    def setUp(self):
-        self.finder = Finder({'min_count': 10, 'min_share': 0.05})
+    def test_no_ollama_configured_returns_empty_and_never_generates_generic_pairs(self):
+        noisy_rows = [row("don't give up on them")] * 40 + [row('give away everything')] * 40 + [row('give anything now')] * 40
+        finder = Finder({'max_per_topic': 4})
+        self.assertEqual(finder.candidates(HEADLINE, noisy_rows, [HEADLINE]), [])
 
-    def topics(self, existing=(TOPIC,), rows=None):
-        return {c['topic']: c for c in self.finder.candidates(TOPIC, rows or dhoni_rows(), list(existing))}
+    def test_ollama_generates_anchored_queries_and_filters_generic_or_unrelated_ones(self):
+        payload = {
+            'message': {
+                'content': json.dumps({
+                    'queries': [
+                        "don't give",
+                        'give away',
+                        'Winter Session Rahul Gandhi',
+                        'Parliament Naxal controversy',
+                        'completely unrelated topic',
+                        '#RahulGandhiParliament',
+                        'Winter Session Rahul Gandhi',
+                    ]
+                })
+            }
+        }
+        request = mock.Mock(return_value=payload)
+        finder = Finder({'max_per_topic': 4}, env={'OLLAMA_MODEL': 'qwen2.5:3b'}, request=request)
+        candidates = finder.candidates(HEADLINE, dhoni_rows(), [HEADLINE])
+        self.assertEqual([c['topic'] for c in candidates], [
+            'Winter Session Rahul Gandhi',
+            'Parliament Naxal controversy',
+            '#RahulGandhiParliament',
+        ])
+        self.assertTrue(all(c['kind'] == 'ollama' for c in candidates))
+        body = request.call_args.kwargs['json']
+        self.assertEqual(body['model'], 'qwen2.5:3b')
+        user_msg = json.loads(body['messages'][1]['content'])
+        self.assertIn('context', user_msg)
+        self.assertIn('#dhonicsk', user_msg['context']['top_hashtags'])
 
-    def test_the_anchor_is_the_topic_word_most_rows_mention(self):
-        self.assertEqual(self.finder.anchors(TOPIC, dhoni_rows()), ['dhoni'])
-        configured = Finder({'anchors': {'Dhoni IPL Retirement': ['MSD']}, 'aliases': {'msd': ['thala']}})
-        self.assertEqual(configured.anchors(TOPIC, dhoni_rows()), ['msd', 'thala'])
-
-    def test_rules_phrases_and_hashtags_with_the_anchor(self):
-        found = self.topics()
-        self.assertEqual(found['dhoni retirement']['kind'], 'rule')
-        self.assertIn('dhoni ipl', found)
-        self.assertIn('dhoni csk', found, 'a two-word phrase from the text')
-        self.assertIn('thala dhoni', found)
-        self.assertNotIn('#DhoniCSK', found, 'the same search as "dhoni csk": the words win')
-        self.assertIn('ms dhoni retirement', found, 'an initial plus the anchor gets the topic\'s specific word')
-        self.assertNotIn('ms dhoni', found)
-        self.assertFalse(any('kohli' in name for name in found), 'never without the anchor')
-        self.assertFalse(any(name in ('dhoni', '#Dhoni') for name in found), 'never the anchor alone')
-
-    def test_scores_count_rows_and_shares_are_of_the_rows_naming_the_subject(self):
-        found = self.topics()
-        retirement = found['dhoni retirement']
-        self.assertEqual(retirement['score'], 30 + 25 + 20)
-        naming = 30 + 25 + 40 + 20 + 30
-        self.assertEqual(retirement['share'], round(75 / naming, 3))
-        self.assertIn(f'of the {naming} collected posts and comments that mention dhoni', retirement['why'])
-        ordered = [c['score'] for c in self.finder.candidates(TOPIC, dhoni_rows(), [TOPIC])]
-        self.assertEqual(ordered, sorted(ordered, reverse=True))
-
-    def test_thresholds(self):
-        strict = Finder({'min_count': 60, 'min_share': 0.0})
-        self.assertEqual([c['topic'] for c in strict.candidates(TOPIC, dhoni_rows(), [TOPIC])], ['dhoni retirement'])
-        self.assertEqual(Finder({'min_share': 0.9}).candidates(TOPIC, dhoni_rows(), [TOPIC]), [])
-        self.assertEqual(self.finder.candidates(TOPIC, [], [TOPIC]), [])
-        self.assertEqual(self.finder.candidates(TOPIC, [row('nothing about him')] * 50, [TOPIC]), [])
-
-    def test_topics_already_in_the_run_and_narrower_ones_are_left_out(self):
-        found = self.topics(existing=(TOPIC, 'Dhoni CSK', 'dhoni retirement'))
-        self.assertNotIn('dhoni csk', found)
-        self.assertNotIn('dhoni retirement', found)
-        self.assertNotIn('ms dhoni retirement', found, 'contains a topic already in the run')
+    def test_ollama_errors_fail_gracefully_and_record_last_error(self):
+        request = mock.Mock(side_effect=ApiError(503))
+        finder = Finder({'max_per_topic': 4}, env={'OLLAMA_MODEL': 'qwen2.5:3b'}, request=request)
+        self.assertEqual(finder.candidates(TOPIC, dhoni_rows(), [TOPIC]), [])
+        self.assertIn('503', finder.last_error)
 
     def test_pick_skips_one_that_contains_a_better_one(self):
         candidates = [{'topic': 'dhoni retirement'}, {'topic': 'ms dhoni retirement'}, {'topic': 'dhoni csk'},
                       {'topic': 'thala dhoni'}]
         self.assertEqual([c['topic'] for c in pick(candidates, 2)], ['dhoni retirement', 'dhoni csk'])
 
-    def test_aliases_with_the_topics_specific_word(self):
-        finder = Finder({'min_count': 5, 'min_share': 0.0, 'aliases': {'dhoni': ['thala']}})
-        rows = dhoni_rows() + [row('Thala retirement news')] * 10 + [row('Dhoni IPL again')] * 60   # ipl: common
-        found = {c['topic']: c for c in finder.candidates(TOPIC, rows, [TOPIC])}
-        self.assertEqual(found['thala retirement']['kind'], 'rule')
-
-    def test_words(self):
+    def test_words_and_anchors(self):
         self.assertEqual(tokens("Dhoni's last IPL’s game"), ['dhoni', 'last', 'ipl', 'game'])
         self.assertEqual(normalize('#Dhoni Retirement!'), 'dhoniretirement')
+        configured = Finder({'anchors': {'Dhoni IPL Retirement': ['MSD']}, 'aliases': {'msd': ['thala']}})
+        self.assertEqual(configured.anchors(TOPIC, dhoni_rows()), ['msd', 'thala'])
 
 
 class ReadRowsTests(unittest.TestCase):
@@ -136,15 +127,25 @@ class FindRelatedInTheRunTests(unittest.TestCase):
         self.addCleanup(self.harness.cleanup)
         config = load_pipeline_config(self.harness.config_path, {
             'server': {'port': free_port()},
-            'related_topics': {'min_records': 100, 'min_count': 10, 'max_per_topic': 3}})
-        self.cp = self.harness.cp = ControlPlane(config, load_all_manifests(config), topics=[TOPIC], console=False)
+            'related_topics': {'min_records': 100, 'max_per_topic': 3}})
+        self.cp = self.harness.cp = ControlPlane(
+            config, load_all_manifests(config), topics=[TOPIC], console=False,
+            env={'OLLAMA_MODEL': 'qwen2.5:3b'},
+        )
         self.cp.state['status'] = 'running'
         self.folder = self.cp.topic_folder(TOPIC)
         write_topic_file(self.folder, [text for text, _, _ in dhoni_rows()])
         self.summary = {'topics': {TOPIC: {'folder': str(self.folder), 'comments': len(dhoni_rows())}}}
 
+    def _mock_ollama(self, queries):
+        return mock.patch.object(
+            self.cp.finder, 'request',
+            return_value={'message': {'content': json.dumps({'queries': queries})}},
+        )
+
     def test_the_best_related_topics_are_added_with_their_parent(self):
-        added = self.cp.find_related(self.summary, now=1000)
+        with self._mock_ollama(['dhoni retirement', 'dhoni csk', 'thala dhoni']):
+            added = self.cp.find_related(self.summary, now=1000)
         self.assertEqual(added, ['dhoni retirement', 'dhoni csk', 'thala dhoni'])
         self.assertEqual(self.cp.state['topics'], [TOPIC] + added)
         self.assertEqual(self.cp.state['topic_parents'], {name: TOPIC for name in added})
@@ -153,7 +154,7 @@ class FindRelatedInTheRunTests(unittest.TestCase):
         self.assertTrue(all(task['parent_topic'] == TOPIC for task in children))
         self.assertTrue(all(task['parent_topic'] is None for task in self.cp.tasks.values() if task['topic'] == TOPIC))
         record = self.cp.state['related'][TOPIC]
-        self.assertEqual((record['anchor'], record['added']), ('dhoni', added))
+        self.assertEqual(record['added'], added)
         self.assertTrue(all(task['csv_topic'] == TOPIC for task in children), 'appended to the parent topic CSV')
         self.assertFalse(self.cp.topic_folder('dhoni csk').is_dir(), 'a related topic has no CSV of its own')
         self.assertIn(self.cp.folder_to_show('dhoni csk'), (self.cp.topic_folder(TOPIC), self.cp.topic_folder(TOPIC) / 'comments.csv'))
@@ -163,14 +164,17 @@ class FindRelatedInTheRunTests(unittest.TestCase):
 
     def test_checked_again_only_after_the_interval_and_never_past_the_limit(self):
         self.cp.related_settings['max_per_topic'] = 1
-        self.assertEqual(self.cp.find_related(self.summary, now=1000), ['dhoni retirement'])
+        with self._mock_ollama(['dhoni retirement']):
+            self.assertEqual(self.cp.find_related(self.summary, now=1000), ['dhoni retirement'])
         self.assertEqual(self.cp.find_related(self.summary, now=1060), [], 'the limit is reached')
         self.cp.related_settings['max_per_topic'] = 2
         self.assertEqual(self.cp.find_related(self.summary, now=1060), [], 'checked a minute ago')
-        self.assertEqual(self.cp.find_related(self.summary, now=1000 + 601), ['dhoni csk'])
+        with self._mock_ollama(['dhoni csk']):
+            self.assertEqual(self.cp.find_related(self.summary, now=1000 + 601), ['dhoni csk'])
 
     def test_related_topics_get_none_of_their_own(self):
-        self.cp.find_related(self.summary, now=1000)
+        with self._mock_ollama(['dhoni csk']):
+            self.cp.find_related(self.summary, now=1000)
         child = self.cp.topic_folder('dhoni csk')
         write_topic_file(child, [text for text, _, _ in dhoni_rows()])
         summary = {'topics': {**self.summary['topics'], 'dhoni csk': {'folder': str(child), 'comments': 500}}}
@@ -189,7 +193,6 @@ class FindRelatedInTheRunTests(unittest.TestCase):
         self.assertEqual(self.cp.state['topics'], [TOPIC])
 
     def test_a_merge_triggers_it_and_a_failure_never_breaks_the_merge(self):
-        from unittest import mock
         with mock.patch.object(ControlPlane, 'find_related', side_effect=RuntimeError('boom')):
             self.assertIsNotNone(self.cp.run_merge())
 

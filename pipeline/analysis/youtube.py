@@ -1,17 +1,15 @@
 """Fetch public YouTube threads and replies for one scraper topic and its collection window."""
 
 from dataclasses import dataclass, field
-import json
 import re
 
 from collectors.common.window import TimeWindow
+from pipeline.ollama import generate_queries, ollama_config
 from pipeline.util import iso_to_ts, redact, utc_now_iso
 from .corpus import text_key, words
 from .http import ApiError, request_json
 
 BASE_URL = 'https://youtube.googleapis.com/youtube/v3/'
-DEFAULT_OLLAMA_URL = 'http://127.0.0.1:11434'
-DEFAULT_OLLAMA_MODEL = 'qwen2.5:3b'
 STOP_WORDS = set('a an and are as at by for from in into is it of on or that the their this to was were '
                  'with after over under about amid says said'.split())
 
@@ -82,44 +80,6 @@ def _eligible(video, query, max_seconds):
     return not tokens or sum(_token_in_text(word, text) for word in tokens) >= required
 
 
-def _ollama_content(response):
-    message = _dict(response.get('message')).get('content')
-    if isinstance(message, str) and message.strip():
-        return message
-    choices = response.get('choices')
-    if isinstance(choices, list) and choices:
-        content = _dict(_dict(choices[0]).get('message')).get('content')
-        if isinstance(content, str) and content.strip():
-            return content
-    return ''
-
-
-def _filter_ollama_queries(raw_queries, topic, existing, max_variants):
-    anchors = {w.casefold() for w in words(topic) if len(w) > 1 and w.casefold() not in STOP_WORDS}
-    seen = {q.casefold() for q in existing}
-    accepted = []
-    for item in raw_queries:
-        if not isinstance(item, str):
-            continue
-        cleaned = ' '.join(item.strip(' "\'`-•*0123456789.)(').split())[:100]
-        tokens = words(cleaned)
-        if not cleaned or not 1 <= len(tokens) <= 8:
-            continue
-        key = cleaned.casefold()
-        if key in seen:
-            continue
-        # Keep non-ASCII translations (e.g. Hindi) freely; require ASCII variants to stay anchored to the topic.
-        if cleaned.isascii() and anchors:
-            lowered = key
-            if not any(_token_in_text(anchor, lowered) for anchor in anchors):
-                continue
-        seen.add(key)
-        accepted.append(cleaned)
-        if len(existing) + len(accepted) >= max_variants:
-            break
-    return accepted
-
-
 @dataclass
 class Collection:
     comments: list = field(default_factory=list)
@@ -166,17 +126,11 @@ class YouTubeClient:
         order = str(env.get('BHB_YOUTUBE_COMMENT_ORDER') or '').strip().lower()
         self.comment_order = order if order in ('time', 'relevance') else 'auto'
 
-        ollama_url = (env.get('BHB_YOUTUBE_OLLAMA_URL') or env.get('OLLAMA_BASE_URL')
-                      or env.get('OLLAMA_HOST') or '').strip().rstrip('/')
-        ollama_model = (env.get('BHB_YOUTUBE_OLLAMA_MODEL') or env.get('OLLAMA_MODEL') or '').strip()
-        if ollama_model and not ollama_url:
-            ollama_url = DEFAULT_OLLAMA_URL
-        elif ollama_url and not ollama_model:
-            ollama_model = DEFAULT_OLLAMA_MODEL
-        if ollama_url and not ollama_url.startswith(('http://', 'https://')):
-            ollama_url = 'http://' + ollama_url
-        self.ollama_url = ollama_url
-        self.ollama_model = ollama_model
+        self.ollama_url, self.ollama_model = ollama_config(
+            env,
+            url_keys=('BHB_YOUTUBE_OLLAMA_URL', 'OLLAMA_BASE_URL', 'OLLAMA_HOST'),
+            model_keys=('BHB_YOUTUBE_OLLAMA_MODEL', 'OLLAMA_MODEL'),
+        )
 
     @property
     def key(self):
@@ -212,28 +166,16 @@ class YouTubeClient:
         if cache_key in self._query_cache:
             return self._query_cache[cache_key]
         needed = self.max_query_variants - len(base)
-        payload = {
-            'model': self.ollama_model,
-            'stream': False,
-            'options': {'temperature': 0.2},
-            'format': {
-                'type': 'object',
-                'properties': {'queries': {'type': 'array', 'items': {'type': 'string'}}},
-                'required': ['queries'],
-            },
-            'messages': [
-                {'role': 'system', 'content': OLLAMA_PROMPT},
-                {'role': 'user', 'content': json.dumps({
-                    'topic': topic[:200],
-                    'already_included': base,
-                    'count': needed,
-                }, ensure_ascii=False)},
-            ],
-        }
         try:
-            response = self.request('POST', f'{self.ollama_url}/api/chat', json=payload, timeout=(2, 15))
-            raw = json.loads(_ollama_content(response))
-            extra = _filter_ollama_queries(raw.get('queries') or [], topic, base, self.max_query_variants)
+            extra = generate_queries(
+                topic,
+                existing=base,
+                count=needed,
+                url=self.ollama_url,
+                model=self.ollama_model,
+                prompt=OLLAMA_PROMPT,
+                request=self.request,
+            )
         except (ApiError, ValueError, TypeError, AttributeError):
             extra = []
         combined = (base + extra)[:self.max_query_variants]

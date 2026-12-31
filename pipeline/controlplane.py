@@ -235,7 +235,7 @@ class ControlPlane:
             if parent and parent != task['topic'] and not task.get('csv_topic'):
                 task.update(csv_topic=parent, csv_slug=topic_slug(parent))
         self.related_settings = config.get('related_topics') or {}
-        self.finder = Finder(self.related_settings)
+        self.finder = Finder(self.related_settings, env=self.env)
         self.log = EventLog(self.run_dir / 'logs', self.run_id, console=console)
         # The token survives --resume, so remote workers and open dashboards reconnect after a restart.
         self.token = (config['server'].get('token') or self.env.get('PIPELINE_TOKEN') or self.state.get('token')
@@ -1621,6 +1621,9 @@ class ControlPlane:
                 continue
             rows = read_rows(merged['folder'])
             candidates = self.finder.candidates(topic, rows, topics)
+            if getattr(self.finder, 'last_error', None):
+                self.log.emit(f'Ollama query generation failed for "{topic}": {self.finder.last_error}',
+                              component='related', level='warning', kind='plan')
             chosen = pick(candidates, limit - len(added))
             with self.lock:
                 self.state['related'][topic] = {
